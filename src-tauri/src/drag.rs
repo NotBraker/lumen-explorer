@@ -36,7 +36,7 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
 
 /// Premultiplied BGRA from straight RGBA (what `IDragSourceHelper` expects).
 fn to_pbgra(mut px: Vec<u8>) -> Vec<u8> {
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;
         let (r, g, b) = (p[0] as u32, p[1] as u32, p[2] as u32);
         p[0] = ((b * a + 127) / 255) as u8;

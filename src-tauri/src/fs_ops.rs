@@ -402,7 +402,7 @@ pub fn read_text_preview(path: &str, max_bytes: u32) -> Result<TextPreview, Stri
 
 fn decode_preview(buf: &[u8], truncated: bool) -> TextPreview {
     let utf16 = |bytes: &[u8], le: bool| -> String {
-        let units = bytes.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
+        let units = bytes.as_chunks::<2>().0.iter().map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) });
         char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect()
     };
     if let Some(rest) = buf.strip_prefix(&[0xFF, 0xFE]) {

@@ -346,8 +346,8 @@ unsafe fn shell_image(factory: &windows::Win32::UI::Shell::IShellItemImageFactor
 /// BGRA (possibly premultiplied, possibly with an all-zero alpha channel) to straight BGRA.
 #[cfg(windows)]
 fn unpremultiply(mut px: Vec<u8>) -> Vec<u8> {
-    let no_alpha = px.chunks_exact(4).all(|p| p[3] == 0);
-    for p in px.chunks_exact_mut(4) {
+    let no_alpha = px.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+    for p in px.as_chunks_mut::<4>().0 {
         if no_alpha {
             p[3] = 255;
         } else if p[3] > 0 && p[3] < 255 {
@@ -362,6 +362,7 @@ fn unpremultiply(mut px: Vec<u8>) -> Vec<u8> {
 
 /// Box-filter downscale so the longest side is at most `max` (BIGGERSIZEOK may return larger).
 #[cfg(windows)]
+#[allow(unknown_lints, clippy::manual_checked_ops)]
 fn downscale(img: Bgra, max: u32) -> Bgra {
     let longest = img.w.max(img.h);
     if longest <= max {

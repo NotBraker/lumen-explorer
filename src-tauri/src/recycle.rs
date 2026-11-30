@@ -33,7 +33,7 @@ fn parse_index(b: &[u8]) -> Option<(u64, i64, String)> {
         }
         _ => return None,
     };
-    let w: Vec<u16> = units.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+    let w: Vec<u16> = units.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
     let path = String::from_utf16_lossy(&w);
     let ms = (filetime / 10_000) as i64 - 11_644_473_600_000;
     (!path.is_empty()).then_some((size, ms, path))
