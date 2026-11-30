@@ -14,6 +14,13 @@ export interface Entry {
   /** lowercase, no dot, "" for none/dirs */
   ext: string;
   hidden: boolean;
+  created: number;
+  accessed: number;
+  /** Raw Windows file attributes (1 = read-only, 2 = hidden, 4 = system). */
+  attrs: number;
+  /** Recycle Bin only: where it was deleted from, and when. */
+  original?: string;
+  deleted?: number;
 }
 
 export interface DirListing {
@@ -154,9 +161,68 @@ export interface DirChangedEvent {
   path: string;
 }
 
+// ---- Windows shell ----
+
+export interface FileOpItem {
+  from: string;
+  dest?: string;
+  name?: string;
+}
+export interface FileOpResult {
+  /** Top-level items that were processed; `to` is where each one ended up. */
+  done: { from: string; to: string }[];
+  failed: { item: string; error: string }[];
+  aborted: boolean;
+}
+export interface ClipFiles {
+  paths: string[];
+  cut: boolean;
+}
+export interface AppHandler {
+  name: string;
+  id: string;
+}
+export interface DetailProp {
+  label: string;
+  value: string;
+}
+export interface HomeItem {
+  entry: Entry;
+  pinned: boolean;
+}
+export interface Resolved {
+  path: string | null;
+  file: string | null;
+  launched: boolean;
+}
+export interface RecycledItem {
+  entry: Entry;
+  original: string;
+  deleted: number;
+}
+export interface DriveInfo {
+  path: string;
+  kind: string;
+  fs: string;
+  total: number;
+  free: number;
+}
+export interface SystemLook {
+  build: number;
+  accentDark: string;
+  accentLight: string;
+}
+export interface NewTemplate {
+  ext: string;
+  name: string;
+}
+
+/** Changes daily, so icons follow a new default app without an endless cache. */
+const ICON_V = Math.floor(Date.now() / 86_400_000);
+
 export const api = {
-  listDir: (path: string, showHidden: boolean) =>
-    invoke<DirListing>("list_dir", { path, showHidden }),
+  listDir: (path: string, showHidden: boolean, showSystem = false) =>
+    invoke<DirListing>("list_dir", { path, showHidden, showSystem }),
   listPlaces: () => invoke<Place[]>("list_places"),
   folderTree: (root: string, maxDepth = 6, maxFolders = 1500) =>
     invoke<FolderTree>("folder_tree", { root, maxDepth, maxFolders }),
@@ -170,10 +236,6 @@ export const api = {
   renameEntry: (path: string, newName: string) =>
     invoke<string>("rename_entry", { path, newName }),
   deleteToTrash: (paths: string[]) => invoke<OpResult>("delete_to_trash", { paths }),
-  copyEntries: (paths: string[], destDir: string) =>
-    invoke<OpResult>("copy_entries", { paths, destDir }),
-  moveEntries: (paths: string[], destDir: string) =>
-    invoke<OpResult>("move_entries", { paths, destDir }),
   readTextPreview: (path: string, maxBytes = 256 * 1024) =>
     invoke<TextPreview>("read_text_preview", { path, maxBytes }),
   /** `exts` narrows to those extensions (files only), `dirsOnly` to folders; empty query = any name. */
@@ -207,4 +269,43 @@ export const api = {
   listZip: (path: string, maxEntries = 20000) => invoke<ZipListing>("list_zip", { path, maxEntries }),
   openTerminal: (path: string) => invoke<void>("open_terminal", { path }),
   openInVscode: (path: string) => invoke<void>("open_in_vscode", { path }),
+
+  // ---- Windows shell ----
+  /** Icon of a shell name ("C:\\x", "::{guid}", "ext:txt", "dir:") at exactly `size` px. */
+  iconUrl: (name: string, size: number) => `${convertFileSrc(name, "thumb")}?s=${size}&i=1&v=${ICON_V}`,
+  /** Classic Windows menu at physical screen coordinates. Resolves with the chosen verb ("" = none). */
+  contextMenu: (paths: string[], dir: string, x: number, y: number, extended: boolean) =>
+    invoke<string>("context_menu", { paths, dir, x: Math.round(x), y: Math.round(y), extended }),
+  invokeVerb: (paths: string[], verb: string) => invoke<void>("invoke_verb", { paths, verb }),
+  /** Copy / move / recycle / delete with the system progress and conflict dialogs. */
+  fileOp: (kind: "copy" | "move" | "recycle" | "delete", items: FileOpItem[], confirm = false) =>
+    invoke<FileOpResult>("file_op", { kind, items, confirm }),
+  clipSet: (paths: string[], cut: boolean) => invoke<void>("clip_set", { paths, cut }),
+  clipGet: () => invoke<ClipFiles>("clip_get"),
+  openWithList: (path: string) => invoke<AppHandler[]>("open_with_list", { path }),
+  openWith: (paths: string[], id: string) => invoke<void>("open_with", { paths, id }),
+  openWithDialog: (path: string) => invoke<void>("open_with_dialog", { path }),
+  showProperties: (paths: string[]) => invoke<void>("show_properties", { paths }),
+  typeNames: (exts: string[]) => invoke<string[]>("type_names", { exts }),
+  itemDetails: (path: string) => invoke<DetailProp[]>("item_details", { path }),
+  itemProps: (paths: string[], names: string[]) => invoke<string[][]>("item_props", { paths, names }),
+  homeItems: () => invoke<HomeItem[]>("home_items"),
+  unpinHome: (path: string) => invoke<void>("unpin_home", { path }),
+  shellList: (name: string) => invoke<Entry[]>("shell_list", { name }),
+  createShortcuts: (targets: string[], dest: string) => invoke<string[]>("create_shortcuts", { targets, dest }),
+  linkTarget: (path: string) => invoke<string | null>("link_target", { path }),
+  resolveInput: (text: string, cwd: string) => invoke<Resolved>("resolve_input", { text, cwd }),
+  networkDriveDialog: (connect: boolean) => invoke<void>("network_drive_dialog", { connect }),
+  recycleList: () => invoke<RecycledItem[]>("recycle_list"),
+  recycleRestore: (paths: string[]) => invoke<string[]>("recycle_restore", { paths }),
+  recycleEmpty: () => invoke<void>("recycle_empty"),
+  drives: () => invoke<DriveInfo[]>("drives"),
+  systemLook: () => invoke<SystemLook>("system_look"),
+  newTemplates: () => invoke<NewTemplate[]>("new_templates"),
+  createFile: (parent: string, name: string) => invoke<string>("create_file", { parent, name }),
+  shortcutWizard: (dir: string) => invoke<void>("shortcut_wizard", { dir }),
+  compress: (paths: string[], dest: string) => invoke<string>("compress", { paths, dest }),
+  extract: (path: string) => invoke<string>("extract", { path }),
+  newWindow: (path: string) => invoke<void>("new_window", { path }),
+  startupPath: () => invoke<string | null>("startup_path"),
 };

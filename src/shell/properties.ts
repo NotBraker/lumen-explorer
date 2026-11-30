@@ -43,7 +43,7 @@ export function showProperties(entries: Entry[], sizes: FolderSizes): void {
   const head = el(
     "div",
     { class: "props-head" },
-    el("span", { class: "props-icon" }, one ? entryIcon(one) : iconEl("i-file")),
+    el("span", { class: "props-icon" }, one ? entryIcon(one, 32) : iconEl("i-file")),
     el("div", { class: "props-name", title }, title),
   );
 

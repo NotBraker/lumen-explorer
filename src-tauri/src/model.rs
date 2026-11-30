@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
     pub name: String,
@@ -17,6 +17,10 @@ pub struct Entry {
     /// Lowercase extension without the dot; "" for none / directories.
     pub ext: String,
     pub hidden: bool,
+    pub created: i64,
+    pub accessed: i64,
+    /// Raw Windows file attributes.
+    pub attrs: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]

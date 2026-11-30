@@ -1,7 +1,7 @@
 {
   "name": "lumen-explorer",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A fast, lightweight Windows file explorer with built-in media playback, smart sorting and AI-assisted organizing.",
   "license": "MIT",
   "keywords": [
@@ -20,7 +20,6 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@crabnebula/tauri-plugin-drag": "^2.1.0",
     "@tauri-apps/api": "~2.12.0",
     "@tauri-apps/plugin-opener": "^2.5.0"
   },

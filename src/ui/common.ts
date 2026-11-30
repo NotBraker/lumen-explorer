@@ -26,12 +26,25 @@ export function formatSize(bytes: number): string {
   let v = bytes / 1024;
   let i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
+  // three significant digits, cut off rather than rounded, as Windows shows sizes
+  const digits = v < 10 ? 2 : v < 100 ? 1 : 0;
+  const f = 10 ** digits;
+  return `${(Math.floor(v * f) / f).toFixed(i === 0 && v === Math.floor(v) ? 0 : digits)} ${units[i]}`;
 }
 
-const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+const dateFmt = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" });
 export function formatDate(ms: number): string {
-  return ms > 0 ? dateFmt.format(ms) : "";
+  return ms > 0 ? dateFmt.format(ms).replace(",", "").replace(/\u202f/g, " ") : "";
+}
+
+/** Details-view size, as Explorer shows it: whole KB, rounded up. */
+export function formatKB(bytes: number): string {
+  return `${Math.ceil(bytes / 1024).toLocaleString()} KB`;
+}
+
+/** A Segoe Fluent Icons glyph (the icon font Windows ships with). */
+export function fl(code: string, cls = ""): HTMLSpanElement {
+  return el("span", { class: cls ? `fl ${cls}` : "fl", "aria-hidden": "true" }, code);
 }
 
 let toastHost: HTMLElement | null = null;

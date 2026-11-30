@@ -5,7 +5,7 @@ import type { Entry, FolderTree } from "../api";
 import { buildPrompt, rootName } from "./prompt";
 
 const file = (name: string, ext: string, size: number, isDir = false): Entry =>
-  ({ name, path: "", isDir, size, modified: 0, ext, hidden: false });
+  ({ name, path: "", isDir, size, modified: 0, ext, hidden: false, created: 0, accessed: 0, attrs: 0 });
 
 export function selfCheckPrompt(): string[] {
   const fails: string[] = [];

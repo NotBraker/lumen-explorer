@@ -1,7 +1,7 @@
 // Command palette (Ctrl+K / Ctrl+Shift+P): one input, fuzzy-ranked commands, places and folders.
 // A modal overlay (aria-modal) so the global shortcut handler stays out of the way while open.
 
-import { el } from "../ui/common";
+import { el, fl } from "../ui/common";
 
 export interface Command {
   id: string;
@@ -156,7 +156,7 @@ export function openPalette(source: (query: string) => Command[], placeholder = 
           id: `pal-opt-${i}`,
           "aria-disabled": c.disabled ? "true" : undefined,
         },
-        el("span", { class: "pal-icon" }, c.icon ?? ""),
+        el("span", { class: "pal-icon" }, c.icon ? fl(c.icon) : null),
         el("span", { class: "pal-text" }, el("span", { class: "pal-label" }, ...highlight(c.label, r.hits)), c.hint ? el("span", { class: "pal-hint" }, c.hint) : null),
         c.shortcut ? el("kbd", { class: "pal-key" }, c.shortcut) : null,
         el("span", { class: "pal-group" }, c.group),

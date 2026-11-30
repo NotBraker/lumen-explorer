@@ -4,9 +4,15 @@ use model::*;
 
 type CmdResult<T> = Result<T, String>;
 
+mod archive;
+mod drag;
 mod fs_ops;
+mod memory;
 mod places;
 mod plan;
+mod recycle;
+mod shell;
+mod theme;
 mod thumbs;
 mod tools;
 mod watch;
@@ -32,8 +38,8 @@ fn journal_dir(app: &tauri::AppHandle) -> CmdResult<std::path::PathBuf> {
 }
 
 #[tauri::command]
-async fn list_dir(path: String, show_hidden: bool) -> CmdResult<DirListing> {
-    blocking(move || fs_ops::list_dir(&path, show_hidden)).await
+async fn list_dir(path: String, show_hidden: bool, show_system: bool) -> CmdResult<DirListing> {
+    blocking(move || fs_ops::list_dir(&path, show_hidden, show_system)).await
 }
 
 #[tauri::command]
@@ -93,16 +99,6 @@ async fn rename_entry(path: String, new_name: String) -> CmdResult<String> {
 #[tauri::command]
 async fn delete_to_trash(paths: Vec<String>) -> CmdResult<OpResult> {
     blocking(move || Ok(fs_ops::delete_to_trash(&paths))).await
-}
-
-#[tauri::command]
-async fn copy_entries(paths: Vec<String>, dest_dir: String) -> CmdResult<OpResult> {
-    blocking(move || fs_ops::copy_entries(&paths, &dest_dir)).await
-}
-
-#[tauri::command]
-async fn move_entries(paths: Vec<String>, dest_dir: String) -> CmdResult<OpResult> {
-    blocking(move || fs_ops::move_entries(&paths, &dest_dir)).await
 }
 
 #[tauri::command]
@@ -183,12 +179,214 @@ async fn open_in_vscode(path: String) -> CmdResult<()> {
     blocking(move || tools::open_in_vscode(&path)).await
 }
 
+/// OS drag of real files to other apps (copy). Resolves when the drag ends; does nothing
+/// unless the primary mouse button is held when it reaches the UI thread.
+#[tauri::command]
+async fn start_drag(app: tauri::AppHandle, paths: Vec<String>, image: Option<drag::DragImage>) -> CmdResult<()> {
+    blocking(move || {
+        // Canonical paths, links resolved (what the previous drag plugin handed to the shell).
+        let paths = paths.iter().map(|p| fs_ops::normalize(p)).collect::<Result<Vec<_>, _>>()?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let _ = tx.send(drag::run(&paths, image));
+        })
+        .map_err(|e| format!("Couldn't start the drag: {e}"))?;
+        rx.recv().map_err(|_| "The drag was interrupted".to_string())?
+    })
+    .await
+}
+
+// ---- Windows shell ----
+
+/// Owner window for shell dialogs.
+fn hwnd(w: &tauri::WebviewWindow) -> isize {
+    w.hwnd().map(|h| h.0 as isize).unwrap_or(0)
+}
+
+/// Classic Windows context menu at physical screen coordinates; resolves with the chosen verb.
+#[tauri::command]
+async fn context_menu(window: tauri::WebviewWindow, paths: Vec<String>, dir: String, x: i32, y: i32, extended: bool) -> CmdResult<String> {
+    let owner = hwnd(&window);
+    blocking(move || shell::context_menu(paths, dir, x, y, extended, owner)).await
+}
+
+#[tauri::command]
+async fn invoke_verb(window: tauri::WebviewWindow, paths: Vec<String>, verb: String) -> CmdResult<()> {
+    let owner = hwnd(&window);
+    blocking(move || shell::invoke_verb(paths, verb, owner)).await
+}
+
+/// Copy / move / recycle / delete with the system progress and conflict dialogs.
+#[tauri::command]
+async fn file_op(window: tauri::WebviewWindow, kind: String, items: Vec<shell::FileOpItem>, confirm: bool) -> CmdResult<shell::FileOpResult> {
+    let owner = hwnd(&window);
+    blocking(move || shell::file_op(kind, items, confirm, owner)).await
+}
+
+#[tauri::command]
+async fn clip_set(paths: Vec<String>, cut: bool) -> CmdResult<()> {
+    blocking(move || shell::clip_set(paths, cut)).await
+}
+
+#[tauri::command]
+async fn clip_get() -> CmdResult<shell::ClipFiles> {
+    blocking(shell::clip_get).await
+}
+
+#[tauri::command]
+async fn open_with_list(path: String) -> CmdResult<Vec<shell::AppHandler>> {
+    blocking(move || shell::open_with_list(path)).await
+}
+
+#[tauri::command]
+async fn open_with(paths: Vec<String>, id: String) -> CmdResult<()> {
+    blocking(move || shell::open_with(paths, id)).await
+}
+
+#[tauri::command]
+async fn open_with_dialog(window: tauri::WebviewWindow, path: String) -> CmdResult<()> {
+    let owner = hwnd(&window);
+    blocking(move || shell::open_with_dialog(path, owner)).await
+}
+
+#[tauri::command]
+async fn show_properties(window: tauri::WebviewWindow, paths: Vec<String>) -> CmdResult<()> {
+    let owner = hwnd(&window);
+    blocking(move || shell::show_properties(paths, owner)).await
+}
+
+#[tauri::command]
+async fn type_names(exts: Vec<String>) -> CmdResult<Vec<String>> {
+    blocking(move || shell::type_names(exts)).await
+}
+
+#[tauri::command]
+async fn item_details(path: String) -> CmdResult<Vec<shell::DetailProp>> {
+    blocking(move || shell::item_details(path)).await
+}
+
+#[tauri::command]
+async fn item_props(paths: Vec<String>, names: Vec<String>) -> CmdResult<Vec<Vec<String>>> {
+    blocking(move || shell::item_props(paths, names)).await
+}
+
+#[tauri::command]
+async fn home_items() -> CmdResult<Vec<shell::HomeItem>> {
+    blocking(shell::home_items).await
+}
+
+#[tauri::command]
+async fn unpin_home(window: tauri::WebviewWindow, path: String) -> CmdResult<()> {
+    let owner = hwnd(&window);
+    blocking(move || shell::unpin_home(path, owner)).await
+}
+
+#[tauri::command]
+async fn shell_list(name: String) -> CmdResult<Vec<Entry>> {
+    blocking(move || shell::shell_list(name)).await
+}
+
+#[tauri::command]
+async fn create_shortcuts(targets: Vec<String>, dest: String) -> CmdResult<Vec<String>> {
+    blocking(move || shell::create_shortcuts(targets, dest)).await
+}
+
+#[tauri::command]
+async fn link_target(path: String) -> CmdResult<Option<String>> {
+    blocking(move || shell::link_target(path)).await
+}
+
+/// Address-bar text: paths, %VARS%, shell: names, URLs and commands.
+#[tauri::command]
+async fn resolve_input(text: String, cwd: String) -> CmdResult<shell::Resolved> {
+    blocking(move || shell::resolve_input(text, cwd)).await
+}
+
+#[tauri::command]
+async fn network_drive_dialog(window: tauri::WebviewWindow, connect: bool) -> CmdResult<()> {
+    let owner = hwnd(&window);
+    blocking(move || shell::network_drive_dialog(connect, owner)).await
+}
+
+#[tauri::command]
+async fn recycle_list() -> CmdResult<Vec<recycle::RecycledItem>> {
+    blocking(recycle::list).await
+}
+
+#[tauri::command]
+async fn recycle_restore(paths: Vec<String>) -> CmdResult<Vec<String>> {
+    blocking(move || recycle::restore(paths)).await
+}
+
+#[tauri::command]
+async fn recycle_empty(window: tauri::WebviewWindow) -> CmdResult<()> {
+    let owner = hwnd(&window);
+    blocking(move || shell::empty_recycle_bin(owner)).await
+}
+
+#[tauri::command]
+async fn drives() -> CmdResult<Vec<theme::DriveInfo>> {
+    blocking(|| Ok(theme::drives())).await
+}
+
+#[tauri::command]
+async fn system_look() -> CmdResult<theme::SystemLook> {
+    blocking(|| Ok(theme::system_look())).await
+}
+
+#[tauri::command]
+async fn new_templates() -> CmdResult<Vec<theme::NewTemplate>> {
+    blocking(theme::new_templates).await
+}
+
+#[tauri::command]
+async fn create_file(parent: String, name: String) -> CmdResult<String> {
+    blocking(move || theme::create_file(&parent, &name)).await
+}
+
+#[tauri::command]
+async fn shortcut_wizard(dir: String) -> CmdResult<()> {
+    blocking(move || theme::shortcut_wizard(&dir)).await
+}
+
+#[tauri::command]
+async fn compress(paths: Vec<String>, dest: String) -> CmdResult<String> {
+    blocking(move || archive::compress(&paths, &dest)).await
+}
+
+#[tauri::command]
+async fn extract(path: String) -> CmdResult<String> {
+    blocking(move || archive::extract(&path)).await
+}
+
+/// Opens another app window (its own process; it doesn't touch the saved tabs).
+#[tauri::command]
+async fn new_window(path: String) -> CmdResult<()> {
+    blocking(move || {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::process::Command::new(exe).arg(path).spawn().map(|_| ()).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Folder passed on the command line, if any.
+#[tauri::command]
+fn startup_path() -> Option<String> {
+    std::env::args().nth(1).filter(|a| !a.starts_with("--"))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_drag::init())
         .manage(watch::WatchState::default())
+        .setup(|app| {
+            memory::install(app);
+            Ok(())
+        })
         .register_asynchronous_uri_scheme_protocol("thumb", thumbs::handle)
         .invoke_handler(tauri::generate_handler![
             list_dir,
@@ -200,8 +398,6 @@ pub fn run() {
             create_folder,
             rename_entry,
             delete_to_trash,
-            copy_entries,
-            move_entries,
             read_text_preview,
             search_names,
             watch_dir,
@@ -214,6 +410,38 @@ pub fn run() {
             list_zip,
             open_terminal,
             open_in_vscode,
+            start_drag,
+            context_menu,
+            invoke_verb,
+            file_op,
+            clip_set,
+            clip_get,
+            open_with_list,
+            open_with,
+            open_with_dialog,
+            show_properties,
+            type_names,
+            item_details,
+            item_props,
+            home_items,
+            unpin_home,
+            shell_list,
+            create_shortcuts,
+            link_target,
+            resolve_input,
+            network_drive_dialog,
+            recycle_list,
+            recycle_restore,
+            recycle_empty,
+            drives,
+            system_look,
+            new_templates,
+            create_file,
+            shortcut_wizard,
+            compress,
+            extract,
+            new_window,
+            startup_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

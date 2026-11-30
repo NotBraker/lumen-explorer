@@ -53,9 +53,8 @@ pub(crate) fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-pub(crate) fn millis(md: &fs::Metadata) -> i64 {
-    md.modified()
-        .ok()
+pub(crate) fn millis(t: std::io::Result<std::time::SystemTime>) -> i64 {
+    t.ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
@@ -102,7 +101,7 @@ pub(crate) fn normalize_dir(input: &str) -> Result<PathBuf, String> {
 pub(crate) fn entry_from(dir: &Path, name: String, md: &fs::Metadata) -> Entry {
     let a = attrs(md);
     let is_dir = a & ATTR_DIRECTORY != 0 || md.is_dir();
-    let hidden = a & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 || name.starts_with('.');
+    let hidden = a & ATTR_HIDDEN != 0;
     let ext = if is_dir {
         String::new()
     } else {
@@ -116,9 +115,12 @@ pub(crate) fn entry_from(dir: &Path, name: String, md: &fs::Metadata) -> Entry {
         name,
         is_dir,
         size: if is_dir { 0 } else { md.len() },
-        modified: millis(md),
+        modified: millis(md.modified()),
         ext,
         hidden,
+        created: millis(md.created()),
+        accessed: millis(md.accessed()),
+        attrs: a,
     }
 }
 
@@ -139,7 +141,7 @@ pub(crate) fn is_within(child: &Path, parent: &Path) -> bool {
 }
 
 /// First free `name`, `name (2)`, … in `dir`.
-fn unique_target(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+pub(crate) fn unique_target(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
     let mut candidate = dir.join(name);
     let mut n = 2;
     while fs::symlink_metadata(&candidate).is_ok() {
@@ -153,7 +155,8 @@ fn unique_target(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
 // list_dir
 // ---------------------------------------------------------------------------
 
-pub fn list_dir(path: &str, show_hidden: bool) -> Result<DirListing, String> {
+/// `show_system`: also list protected operating system files (hidden + system).
+pub fn list_dir(path: &str, show_hidden: bool, show_system: bool) -> Result<DirListing, String> {
     let dir = normalize_dir(path)?;
     let rd = fs::read_dir(&dir).map_err(|e| format!("Cannot read '{}': {e}", dir.display()))?;
     let mut entries = Vec::with_capacity(256);
@@ -161,7 +164,8 @@ pub fn list_dir(path: &str, show_hidden: bool) -> Result<DirListing, String> {
         let Ok(md) = e.metadata() else { continue };
         let name = e.file_name().to_string_lossy().into_owned();
         let entry = entry_from(&dir, name, &md);
-        if !show_hidden && entry.hidden {
+        let protected = entry.hidden && entry.attrs & ATTR_SYSTEM != 0;
+        if (entry.hidden && !show_hidden) || (protected && !show_system) {
             continue;
         }
         entries.push(entry);
@@ -333,15 +337,16 @@ pub fn rename_entry(path: &str, new_name: &str) -> Result<String, String> {
 }
 
 pub fn delete_to_trash(paths: &[String]) -> OpResult {
+    let _com = crate::thumbs::com::init();
     let mut done = 0;
     let mut failed = Vec::new();
     for p in paths {
-        let path = Path::new(p);
-        if fs::symlink_metadata(path).is_err() {
+        if fs::symlink_metadata(Path::new(p)).is_err() {
             failed.push(OpFailure { item: p.clone(), error: "Item does not exist".into() });
             continue;
         }
-        match trash::delete(path) {
+        // Parent canonicalized, the item itself not (a link is recycled, not its target).
+        match normalize_item(p).and_then(|item| recycle(&item)) {
             Ok(()) => done += 1,
             Err(e) => failed.push(OpFailure { item: p.clone(), error: format!("Could not move to Recycle Bin: {e}") }),
         }
@@ -349,126 +354,34 @@ pub fn delete_to_trash(paths: &[String]) -> OpResult {
     OpResult { done, failed }
 }
 
-// ---------------------------------------------------------------------------
-// copy / move
-// ---------------------------------------------------------------------------
-
-/// Iterative recursive copy. Fails on the first error; refuses links/junctions inside.
-fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
-    let mut stack = vec![(src.to_path_buf(), dst.to_path_buf())];
-    while let Some((s, d)) = stack.pop() {
-        fs::create_dir(&d).map_err(|e| format!("Could not create '{}': {e}", d.display()))?;
-        let rd = fs::read_dir(&s).map_err(|e| format!("Could not read '{}': {e}", s.display()))?;
-        for e in rd {
-            let e = e.map_err(|e| e.to_string())?;
-            let md = e.metadata().map_err(|e| e.to_string())?;
-            let a = attrs(&md);
-            let from = e.path();
-            let to = d.join(e.file_name());
-            if a & ATTR_DIRECTORY != 0 {
-                if a & ATTR_REPARSE != 0 {
-                    return Err(format!("Folder contains a link or junction that can't be copied: {}", from.display()));
-                }
-                stack.push((from, to));
-            } else {
-                fs::copy(&from, &to).map_err(|e| format!("Could not copy '{}': {e}", from.display()))?;
-            }
+/// Moves one item to the Recycle Bin through the shell (same flags Explorer-like tools use:
+/// no UI, undoable, and a confirmation instead of a silent permanent delete for items too
+/// big for the bin). Needs COM on the calling thread.
+#[cfg(windows)]
+fn recycle(path: &Path) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::UI::Shell::{
+        FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOF_ALLOWUNDO, FOF_NO_UI,
+        FOF_WANTNUKEWARNING,
+    };
+    unsafe {
+        let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| e.message())?;
+        op.SetOperationFlags(FOF_NO_UI | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING).map_err(|e| e.message())?;
+        let item: IShellItem =
+            SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).map_err(|e| e.message())?;
+        op.DeleteItem(&item, None).map_err(|e| e.message())?;
+        op.PerformOperations().map_err(|e| e.message())?;
+        if op.GetAnyOperationsAborted().map_err(|e| e.message())?.as_bool() {
+            return Err("The operation was aborted".into());
         }
     }
     Ok(())
 }
 
-fn copy_item(src: &Path, dst: &Path, is_dir: bool) -> Result<(), String> {
-    if is_dir {
-        copy_dir_all(src, dst)
-    } else {
-        fs::copy(src, dst).map(|_| ()).map_err(|e| format!("Could not copy: {e}"))
-    }
-}
-
-fn transfer(paths: &[String], dest_dir: &str, is_move: bool) -> Result<OpResult, String> {
-    let dest = normalize_dir(dest_dir)?;
-    let mut done = 0;
-    let mut failed = Vec::new();
-    for p in paths {
-        let src = match normalize_item(p) {
-            Ok(s) => s,
-            Err(e) => {
-                failed.push(OpFailure { item: p.clone(), error: e });
-                continue;
-            }
-        };
-        let Some(name) = src.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            failed.push(OpFailure { item: p.clone(), error: "Cannot copy or move a drive root".into() });
-            continue;
-        };
-        let md = match fs::symlink_metadata(&src) {
-            Ok(m) => m,
-            Err(e) => {
-                failed.push(OpFailure { item: p.clone(), error: e.to_string() });
-                continue;
-            }
-        };
-        let is_link = attrs(&md) & ATTR_REPARSE != 0 || md.file_type().is_symlink();
-        let is_dir = attrs(&md) & ATTR_DIRECTORY != 0 || md.is_dir();
-        if is_dir && is_link && !is_move {
-            failed.push(OpFailure { item: p.clone(), error: "Copying links or junctions is not supported".into() });
-            continue;
-        }
-        let canonical = dunce::canonicalize(&src).unwrap_or_else(|_| src.clone());
-        if is_dir && (is_within(&dest, &src) || is_within(&dest, &canonical)) {
-            failed.push(OpFailure { item: p.clone(), error: "Cannot copy or move a folder into itself".into() });
-            continue;
-        }
-        let same_parent = src.parent().is_some_and(|par| lower_path(par) == lower_path(&dest));
-        if is_move && same_parent {
-            done += 1; // already there
-            continue;
-        }
-        let target = unique_target(&dest, &name, is_dir);
-        let res = if is_move {
-            match fs::rename(&src, &target) {
-                Ok(()) => Ok(()),
-                Err(e) if e.raw_os_error() == Some(17) && is_link => {
-                    Err(format!("Links and junctions can't be moved to another drive: {e}"))
-                }
-                Err(e) if e.raw_os_error() == Some(17) => {
-                    // ERROR_NOT_SAME_DEVICE: copy, then delete source only after full success.
-                    match copy_item(&src, &target, is_dir) {
-                        Ok(()) => {
-                            let del = if is_dir { fs::remove_dir_all(&src) } else { fs::remove_file(&src) };
-                            del.map_err(|e| format!("Copied, but could not remove the original: {e}"))
-                        }
-                        Err(e) => {
-                            // clean up partial copy
-                            if is_dir {
-                                let _ = fs::remove_dir_all(&target);
-                            } else {
-                                let _ = fs::remove_file(&target);
-                            }
-                            Err(e)
-                        }
-                    }
-                }
-                Err(e) => Err(format!("Could not move: {e}")),
-            }
-        } else {
-            copy_item(&src, &target, is_dir)
-        };
-        match res {
-            Ok(()) => done += 1,
-            Err(error) => failed.push(OpFailure { item: p.clone(), error }),
-        }
-    }
-    Ok(OpResult { done, failed })
-}
-
-pub fn copy_entries(paths: &[String], dest_dir: &str) -> Result<OpResult, String> {
-    transfer(paths, dest_dir, false)
-}
-
-pub fn move_entries(paths: &[String], dest_dir: &str) -> Result<OpResult, String> {
-    transfer(paths, dest_dir, true)
+#[cfg(not(windows))]
+fn recycle(_path: &Path) -> Result<(), String> {
+    Err("Not supported on this platform".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -518,6 +431,26 @@ fn decode_preview(buf: &[u8], truncated: bool) -> TextPreview {
 mod tests {
     use super::*;
 
+    /// Puts a small temp file in the real Recycle Bin: `cargo test -- --ignored recycle`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn recycle_bin_roundtrip() {
+        let d = std::env::temp_dir().join(format!("lumen_recycle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("lumen recycle test.txt");
+        fs::write(&f, b"x").unwrap();
+        let missing = path_str(&d.join("missing.txt"));
+        let r = delete_to_trash(&[path_str(&f), missing.clone()]);
+        assert_eq!(r.done, 1, "{:?}", r.failed);
+        assert_eq!(r.failed.len(), 1);
+        assert_eq!(r.failed[0].item, missing);
+        assert_eq!(r.failed[0].error, "Item does not exist");
+        assert!(fs::symlink_metadata(&f).is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn preview_decoding() {
         let p = decode_preview(b"\xEF\xBB\xBFhello", false);
@@ -565,30 +498,20 @@ mod tests {
     }
 
     #[test]
-    fn copy_move_roundtrip() {
+    fn create_rename() {
         let base = std::env::temp_dir().join(format!("lumen_fsops_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("src/sub")).unwrap();
-        fs::write(base.join("src/sub/f.txt"), b"x").unwrap();
-        fs::create_dir_all(base.join("dst")).unwrap();
-        let s = path_str(&base.join("src"));
-        let d = path_str(&base.join("dst"));
-        let r = copy_entries(std::slice::from_ref(&s), &d).unwrap();
-        assert_eq!(r.done, 1);
-        let r = copy_entries(std::slice::from_ref(&s), &d).unwrap();
-        assert_eq!(r.done, 1);
-        assert!(base.join("dst/src (2)/sub/f.txt").exists());
-        // into itself
-        let r = move_entries(std::slice::from_ref(&s), &path_str(&base.join("src/sub"))).unwrap();
-        assert_eq!(r.failed.len(), 1);
-        let r = move_entries(std::slice::from_ref(&s), &d).unwrap();
-        assert_eq!(r.done, 1);
-        assert!(base.join("dst/src (3)/sub/f.txt").exists());
-        // rename case-only
-        let np = rename_entry(&path_str(&base.join("dst/src (3)")), "SRC (3)").unwrap();
+        fs::create_dir_all(base.join("src (3)")).unwrap();
+        fs::write(base.join(".dot"), b"x").unwrap();
+        let d = path_str(&base);
+        // case-only rename
+        let np = rename_entry(&path_str(&base.join("src (3)")), "SRC (3)").unwrap();
         assert!(np.ends_with("SRC (3)"));
         assert!(create_folder(&d, "CON").is_err());
         assert!(create_folder(&d, "SRC (3)").is_err());
+        // dot files aren't hidden on Windows
+        let l = list_dir(&d, false, false).unwrap();
+        assert!(l.entries.iter().any(|e| e.name == ".dot" && e.created > 0));
         let _ = fs::remove_dir_all(&base);
     }
 }

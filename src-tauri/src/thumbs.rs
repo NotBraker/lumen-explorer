@@ -22,11 +22,15 @@ const CACHE_CAP_BYTES: u64 = 300 * 1024 * 1024;
 struct Job {
     path: PathBuf,
     size: u32,
+    /// Shell icon instead of a thumbnail.
+    icon: bool,
     responder: UriSchemeResponder,
 }
 
 struct Pool {
     tx: Sender<Job>,
+    /// Icons have their own workers so slow thumbnails never hold them up.
+    icons: Sender<Job>,
 }
 
 static POOL: OnceLock<Option<Pool>> = OnceLock::new();
@@ -63,8 +67,22 @@ pub(crate) fn parse_request(uri: &str) -> Option<(PathBuf, u32)> {
     Some((PathBuf::from(decoded.replace('/', "\\")), size.clamp(32, 512)))
 }
 
+/// `i=1`: the path is a shell name ("C:\\x", "::{guid}", "dir:" = a plain folder, "ext:txt", "ext:" = no extension) and the
+/// reply is its icon at exactly `s` px.
+fn parse_icon(uri: &str) -> Option<(PathBuf, u32)> {
+    let (_, query) = uri.split_once('?')?;
+    if !query.split('&').any(|kv| kv == "i=1") {
+        return None;
+    }
+    let size = query.split('&').find_map(|kv| kv.strip_prefix("s=")).and_then(|v| v.parse().ok()).unwrap_or(16u32);
+    Some((parse_request(uri)?.0, size.clamp(16, 256)))
+}
+
 pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: Request<Vec<u8>>, responder: UriSchemeResponder) {
-    let Some((path, size)) = parse_request(&request.uri().to_string()) else {
+    let uri = request.uri().to_string();
+    let icon = parse_icon(&uri);
+    let is_icon = icon.is_some();
+    let Some((path, size)) = icon.or_else(|| parse_request(&uri)) else {
         return respond(responder, StatusCode::NOT_FOUND, Vec::new());
     };
     let pool = POOL.get_or_init(|| {
@@ -74,7 +92,8 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: Request<Vec<u8>
     let Some(pool) = pool else {
         return respond(responder, StatusCode::SERVICE_UNAVAILABLE, Vec::new());
     };
-    match pool.tx.try_send(Job { path, size, responder }) {
+    let tx = if is_icon { &pool.icons } else { &pool.tx };
+    match tx.try_send(Job { path, size, icon: is_icon, responder }) {
         Ok(()) => {}
         Err(TrySendError::Full(j)) | Err(TrySendError::Disconnected(j)) => {
             respond(j.responder, StatusCode::SERVICE_UNAVAILABLE, Vec::new())
@@ -85,22 +104,24 @@ pub fn handle<R: Runtime>(ctx: UriSchemeContext<'_, R>, request: Request<Vec<u8>
 fn start_pool(cache_dir: PathBuf) -> Pool {
     let _ = fs::create_dir_all(&cache_dir);
     let (tx, rx) = bounded::<Job>(QUEUE);
+    let (icons, irx) = bounded::<Job>(QUEUE);
     {
         let dir = cache_dir.clone();
         let _ = std::thread::Builder::new().name("thumb-prune".into()).spawn(move || prune_cache(&dir, CACHE_CAP_BYTES));
     }
-    for i in 0..WORKERS {
-        let rx = rx.clone();
+    for i in 0..WORKERS * 2 {
+        let rx = if i < WORKERS { rx.clone() } else { irx.clone() };
         let dir = cache_dir.clone();
         let _ = std::thread::Builder::new().name(format!("thumb-{i}")).spawn(move || worker(rx, dir));
     }
-    Pool { tx }
+    Pool { tx, icons }
 }
 
 fn worker(rx: Receiver<Job>, cache_dir: PathBuf) {
     let _com = com::init();
     while let Ok(job) = rx.recv() {
-        let (status, body) = match serve(&job.path, job.size, &cache_dir) {
+        let png = if job.icon { icon_png(&job.path, job.size) } else { serve(&job.path, job.size, &cache_dir) };
+        let (status, body) = match png {
             Some(png) => (StatusCode::OK, png),
             None => (StatusCode::NOT_FOUND, Vec::new()),
         };
@@ -178,10 +199,11 @@ fn prune_cache(dir: &Path, cap: u64) {
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-mod com {
+pub(crate) mod com {
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 
     pub struct ComGuard(bool);
+    /// Initializes COM (STA) for this thread until the guard drops.
     pub fn init() -> ComGuard {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         ComGuard(hr.is_ok())
@@ -196,13 +218,13 @@ mod com {
 }
 
 #[cfg(not(windows))]
-mod com {
+pub(crate) mod com {
     pub fn init() {}
 }
 
-/// RGBA pixels, top-down.
+/// BGRA pixels (straight alpha), top-down.
 #[cfg(windows)]
-struct Rgba {
+struct Bgra {
     w: u32,
     h: u32,
     px: Vec<u8>,
@@ -216,25 +238,69 @@ pub(crate) fn generate_png(path: &Path, size: u32, cache_only: bool) -> Option<V
 }
 
 #[cfg(windows)]
-fn shell_thumbnail(path: &Path, size: u32, cache_only: bool) -> Option<Rgba> {
+fn shell_thumbnail(path: &Path, size: u32, cache_only: bool) -> Option<Bgra> {
     use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_INCACHEONLY,
+        SIIGBF_THUMBNAILONLY,
+    };
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None).ok()?;
+        let mut flags = SIIGBF_BIGGERSIZEOK.0 | SIIGBF_THUMBNAILONLY.0;
+        if cache_only {
+            flags |= SIIGBF_INCACHEONLY.0;
+        }
+        shell_image(&factory, size, flags)
+    }
+}
+
+/// Icon of a shell item, or of a file type ("ext:txt") that needs no existing file.
+#[cfg(windows)]
+pub(crate) fn icon_png(name: &Path, size: u32) -> Option<Vec<u8>> {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::{
+        ILFree, IShellItemImageFactory, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHSimpleIDListFromPath,
+        SIIGBF_ICONONLY,
+    };
+    let name = name.to_string_lossy();
+    unsafe {
+        let factory: IShellItemImageFactory = match name.strip_prefix("ext:") {
+            Some(ext) => {
+                let fake = if ext.is_empty() { r"C:\x".to_string() } else { format!(r"C:\x.{ext}") };
+                let pidl = SHSimpleIDListFromPath(&HSTRING::from(fake));
+                if pidl.is_null() {
+                    return None;
+                }
+                let it = SHCreateItemFromIDList(pidl);
+                ILFree(Some(pidl as *const _));
+                it.ok()?
+            }
+            None => {
+                let folder = (name == "dir:").then(|| std::env::var("windir").ok().map(|w| w + r"\Web")).flatten();
+                let real = folder.as_deref().unwrap_or(&name);
+                SHCreateItemFromParsingName(&HSTRING::from(real), None).ok()?
+            }
+        };
+        encode_png(&shell_image(&factory, size, SIIGBF_ICONONLY.0)?)
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn icon_png(_name: &Path, _size: u32) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(windows)]
+unsafe fn shell_image(factory: &windows::Win32::UI::Shell::IShellItemImageFactory, size: u32, flags: i32) -> Option<Bgra> {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
         BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
     };
-    use windows::Win32::UI::Shell::{
-        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_INCACHEONLY,
-        SIIGBF_THUMBNAILONLY,
-    };
+    use windows::Win32::UI::Shell::SIIGBF;
 
-    let wide = HSTRING::from(path.as_os_str());
     unsafe {
-        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&wide, None).ok()?;
-        let mut flags = SIIGBF_BIGGERSIZEOK.0 | SIIGBF_THUMBNAILONLY.0;
-        if cache_only {
-            flags |= SIIGBF_INCACHEONLY.0;
-        }
         let side = size as i32;
         let hbmp = factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF(flags)).ok()?;
         let obj = HGDIOBJ(hbmp.0);
@@ -270,19 +336,18 @@ fn shell_thumbnail(path: &Path, size: u32, cache_only: bool) -> Option<Rgba> {
             if lines != h {
                 return None;
             }
-            Some(Rgba { w: w as u32, h: h as u32, px: bgra_to_rgba(px) })
+            Some(Bgra { w: w as u32, h: h as u32, px: unpremultiply(px) })
         })();
         let _ = DeleteObject(obj);
         result
     }
 }
 
-/// BGRA (possibly premultiplied, possibly with an all-zero alpha channel) to straight RGBA.
+/// BGRA (possibly premultiplied, possibly with an all-zero alpha channel) to straight BGRA.
 #[cfg(windows)]
-fn bgra_to_rgba(mut px: Vec<u8>) -> Vec<u8> {
+fn unpremultiply(mut px: Vec<u8>) -> Vec<u8> {
     let no_alpha = px.chunks_exact(4).all(|p| p[3] == 0);
     for p in px.chunks_exact_mut(4) {
-        p.swap(0, 2);
         if no_alpha {
             p[3] = 255;
         } else if p[3] > 0 && p[3] < 255 {
@@ -297,7 +362,7 @@ fn bgra_to_rgba(mut px: Vec<u8>) -> Vec<u8> {
 
 /// Box-filter downscale so the longest side is at most `max` (BIGGERSIZEOK may return larger).
 #[cfg(windows)]
-fn downscale(img: Rgba, max: u32) -> Rgba {
+fn downscale(img: Bgra, max: u32) -> Bgra {
     let longest = img.w.max(img.h);
     if longest <= max {
         return img;
@@ -333,22 +398,56 @@ fn downscale(img: Rgba, max: u32) -> Rgba {
             out[o + 3] = (acc[3] / n) as u8;
         }
     }
-    Rgba { w: nw, h: nh, px: out }
+    Bgra { w: nw, h: nh, px: out }
 }
 
+/// PNG via the Windows Imaging Component. Needs COM on the calling thread.
 #[cfg(windows)]
-fn encode_png(img: &Rgba) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, img.w, img.h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        let mut w = enc.write_header().ok()?;
-        w.write_image_data(&img.px).ok()?;
-        w.finish().ok()?;
+fn encode_png(img: &Bgra) -> Option<Vec<u8>> {
+    use std::cell::RefCell;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+        WICBitmapEncoderNoCache,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER, STREAM_SEEK_END, STREAM_SEEK_SET};
+    use windows::Win32::UI::Shell::SHCreateMemStream;
+
+    thread_local! {
+        static FACTORY: RefCell<Option<IWICImagingFactory>> = const { RefCell::new(None) };
     }
-    Some(out)
+    let factory = FACTORY.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.is_none() {
+            *f = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }.ok();
+        }
+        f.clone()
+    })?;
+    unsafe {
+        let stream = SHCreateMemStream(None)?;
+        let enc = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).ok()?;
+        enc.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let (mut frame, mut props) = (None, None);
+        enc.CreateNewFrame(&mut frame, &mut props).ok()?;
+        let frame = frame?;
+        frame.Initialize(props.as_ref()).ok()?;
+        frame.SetSize(img.w, img.h).ok()?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut fmt).ok()?;
+        if fmt != GUID_WICPixelFormat32bppBGRA {
+            return None;
+        }
+        frame.WritePixels(img.h, img.w * 4, &img.px).ok()?;
+        frame.Commit().ok()?;
+        enc.Commit().ok()?;
+        let mut len = 0u64;
+        stream.Seek(0, STREAM_SEEK_END, Some(&mut len)).ok()?;
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut out = vec![0u8; usize::try_from(len).ok()?];
+        let mut read = 0u32;
+        stream.Read(out.as_mut_ptr().cast(), out.len() as u32, Some(&mut read)).ok().ok()?;
+        out.truncate(read as usize);
+        Some(out)
+    }
 }
 
 #[cfg(test)]
@@ -366,6 +465,18 @@ mod tests {
         let (_, s) = parse_request("http://thumb.localhost/C%3A%5Cz.png").unwrap();
         assert_eq!(s, 256);
         assert!(parse_request("http://thumb.localhost/").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn icons() {
+        assert_eq!(parse_icon("http://thumb.localhost/ext%3Atxt?s=16&i=1").unwrap(), (PathBuf::from("ext:txt"), 16));
+        assert!(parse_icon("http://thumb.localhost/C%3A%5Cx.txt?s=16").is_none());
+        let _com = com::init();
+        for n in ["ext:txt", "ext:", "dir:", r"C:\Windows", "shell:MyComputerFolder", "shell:RecycleBinFolder"] {
+            let png = icon_png(Path::new(n), 16).unwrap_or_else(|| panic!("no icon for {n}"));
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        }
     }
 
     #[test]
@@ -398,10 +509,10 @@ mod tests {
                 px.extend_from_slice(&[(x * 255 / w) as u8, (y * 255 / h) as u8, 128, 255]);
             }
         }
-        let png_bytes = encode_png(&Rgba { w, h, px }).unwrap();
+        let _com = com::init();
+        let png_bytes = encode_png(&Bgra { w, h, px }).unwrap();
         fs::write(&src, png_bytes).unwrap();
 
-        let _com = com::init();
         let out = generate_png(&src, 128, false).expect("shell returned no thumbnail");
         assert_eq!(&out[..8], b"\x89PNG\r\n\x1a\n");
         let dec = png::Decoder::new(std::io::Cursor::new(&out)).read_info().unwrap();

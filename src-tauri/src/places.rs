@@ -76,7 +76,7 @@ fn drives() -> Vec<Place> {
                 Some(l) => format!("{l} ({short})"),
                 None => format!("Local Disk ({short})"),
             },
-            2 => format!("Removable Disk ({short})"),
+            2 => format!("USB Drive ({short})"),
             4 => format!("Network Drive ({short})"),
             5 => format!("CD Drive ({short})"),
             6 => format!("RAM Disk ({short})"),
@@ -92,13 +92,41 @@ fn drives() -> Vec<Place> {
     vec![Place { name: "/".into(), path: "/".into(), kind: "drive".into() }]
 }
 
+#[cfg(windows)]
+fn known_folder(kind: &str) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos,
+        SHGetKnownFolderPath, KF_FLAG_DEFAULT,
+    };
+    let id = match kind {
+        "desktop" => FOLDERID_Desktop,
+        "documents" => FOLDERID_Documents,
+        "downloads" => FOLDERID_Downloads,
+        "pictures" => FOLDERID_Pictures,
+        "music" => FOLDERID_Music,
+        "videos" => FOLDERID_Videos,
+        _ => return None,
+    };
+    unsafe {
+        let w = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = w.to_string().ok();
+        CoTaskMemFree(Some(w.0 as *const _));
+        s.map(PathBuf::from)
+    }
+}
+
+#[cfg(not(windows))]
+fn known_folder(_kind: &str) -> Option<PathBuf> {
+    None
+}
+
 pub fn list_places() -> Vec<Place> {
     let mut out = Vec::new();
     if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from) {
         if home.is_dir() {
             out.push(Place { name: "Home".into(), path: home.to_string_lossy().into_owned(), kind: "home".into() });
         }
-        let onedrive = std::env::var_os("OneDrive").map(PathBuf::from);
         for (dir, kind) in [
             ("Desktop", "desktop"),
             ("Documents", "documents"),
@@ -107,15 +135,11 @@ pub fn list_places() -> Vec<Place> {
             ("Music", "music"),
             ("Videos", "videos"),
         ] {
-            let mut p = home.join(dir);
-            if !p.is_dir() {
-                // OneDrive folder backup redirects some known folders.
-                match onedrive.as_ref().map(|o| o.join(dir)) {
-                    Some(o) if o.is_dir() => p = o,
-                    _ => continue,
-                }
+            // The shell knows where redirected folders (OneDrive backup, moved drives) really are.
+            let p = known_folder(kind).unwrap_or_else(|| home.join(dir));
+            if p.is_dir() {
+                out.push(Place { name: dir.into(), path: p.to_string_lossy().into_owned(), kind: kind.into() });
             }
-            out.push(Place { name: dir.into(), path: p.to_string_lossy().into_owned(), kind: kind.into() });
         }
     }
     out.extend(drives());

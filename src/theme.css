@@ -1,51 +1,114 @@
-/* Design tokens shared by every stylesheet. Dark by default, light via prefers-color-scheme. */
+/* Design tokens shared by every stylesheet. Values follow Windows 11 File Explorer; dark by
+   default, light via prefers-color-scheme. --accent-dark / --accent-light come from the system. */
 :root {
-  --bg: #0f1115;
-  --panel: #161920;
-  --panel-2: #1d212a;
-  --panel-3: #262b36;
-  --border: #2a2f3a;
-  --text: #e6e8ee;
-  --text-dim: #9aa1b1;
-  --text-faint: #6b7283;
-  --accent: #4c8dff;
-  --accent-soft: rgba(76, 141, 255, 0.16);
-  --select: rgba(76, 141, 255, 0.24);
-  --ok: #3ccf8e;
-  --warn: #f5b642;
-  --danger: #ff5c6c;
+  --accent-dark: #60cdff;
+  --accent-light: #005fb8;
+
+  --bg: #191919;
+  --panel: #191919;
+  --panel-2: #2c2c2c;
+  --panel-3: #383838;
+  --border: #3a3a3a;
+  --border-soft: #2b2b2b;
+  --text: #ffffff;
+  --text-dim: #d0d0d0;
+  --text-faint: #9a9a9a;
+  --accent: var(--accent-dark);
+  --on-accent: #000000;
+  --accent-soft: color-mix(in srgb, var(--accent) 18%, transparent);
+  --select: color-mix(in srgb, var(--accent) 28%, transparent);
+  --ok: #6ccb5f;
+  --warn: #fce100;
+  --danger: #ff99a4;
+  --danger-fill: #c42b1c;
+
+  /* title bar and address row sit on Mica */
+  --title: #202020;
+  --layer: #2b2b2b;
+  --field: rgba(255, 255, 255, 0.06);
+  --field-hover: rgba(255, 255, 255, 0.09);
+  --status: #1c1c1c;
+  --hero: #222222;
+  --hover: rgba(255, 255, 255, 0.07);
+  --press: rgba(255, 255, 255, 0.04);
+  /* list rows, measured from Explorer */
+  --row-hover: #303030;
+  --row-sel: #464646;
+  --row-sel-focus: #505050;
+  --row-line: #c3c3c3;
+  --head-sep: #636363;
+  --nav-sel: #333333;
+  --glyph: #4cc2ff;
+  --menu: #2c2c2c;
+  --menu-border: #1a1a1a;
+  --menu-line: rgba(255, 255, 255, 0.09);
+
   --radius: 8px;
-  --radius-sm: 5px;
+  --radius-sm: 4px;
   --row-h: 28px;
   --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --mono: "Cascadia Code", Consolas, monospace;
-  --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  --icons: "Segoe Fluent Icons", "Segoe MDL2 Assets";
+  --shadow: 0 8px 16px rgba(0, 0, 0, 0.35), 0 0 2px rgba(0, 0, 0, 0.4);
   color-scheme: dark;
+}
+:root.mica {
+  --title: transparent;
+  --layer: rgba(255, 255, 255, 0.088);
 }
 
 @media (prefers-color-scheme: light) {
   :root {
-    --bg: #f4f5f8;
+    --bg: #ffffff;
     --panel: #ffffff;
-    --panel-2: #eef0f4;
-    --panel-3: #e2e5ec;
-    --border: #d8dce4;
-    --text: #1b1e25;
-    --text-dim: #5a6172;
-    --text-faint: #8a90a0;
-    --accent: #2f6fe8;
-    --accent-soft: rgba(47, 111, 232, 0.12);
-    --select: rgba(47, 111, 232, 0.18);
-    --shadow: 0 10px 30px rgba(0, 0, 0, 0.15);
+    --panel-2: #f3f3f3;
+    --panel-3: #e5e5e5;
+    --border: #e5e5e5;
+    --border-soft: #ebebeb;
+    --text: #1a1a1a;
+    --text-dim: #444444;
+    --text-faint: #6b6b6b;
+    --accent: var(--accent-light);
+    --on-accent: #ffffff;
+    --ok: #0f7b0f;
+    --warn: #9d5d00;
+    --danger: #c42b1c;
+    --title: #f3f3f3;
+    --layer: #fbfbfb;
+    --field: rgba(0, 0, 0, 0.035);
+    --field-hover: rgba(0, 0, 0, 0.055);
+    --status: #f9f9f9;
+    --hero: #f7f7f7;
+    --hover: rgba(0, 0, 0, 0.045);
+    --press: rgba(0, 0, 0, 0.03);
+    --row-hover: #e5f3ff;
+    --row-sel: #cce8ff;
+    --row-sel-focus: #cce8ff;
+    --row-line: #99d1ff;
+    --head-sep: #e5e5e5;
+    --nav-sel: #e9e9e9;
+    --glyph: #0067c0;
+    --menu: #f9f9f9;
+    --menu-border: #d6d6d6;
+    --menu-line: rgba(0, 0, 0, 0.08);
+    --shadow: 0 8px 16px rgba(0, 0, 0, 0.14), 0 0 2px rgba(0, 0, 0, 0.12);
     color-scheme: light;
+  }
+  :root.mica {
+    --title: transparent;
+    --layer: rgba(255, 255, 255, 0.7);
   }
 }
 
-.toast-host { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 1000; }
-.toast { background: var(--panel-3); color: var(--text); border: 1px solid var(--border); border-left: 3px solid var(--accent);
-  padding: 10px 14px; border-radius: var(--radius-sm); box-shadow: var(--shadow); font: 13px var(--font); max-width: 420px; }
+.toast-host { position: fixed; right: 16px; bottom: 40px; display: flex; flex-direction: column; gap: 8px; z-index: 1000; }
+.toast { background: var(--menu); color: var(--text); border: 1px solid var(--menu-line); border-left: 3px solid var(--accent);
+  padding: 10px 14px; border-radius: var(--radius); box-shadow: var(--shadow); font: 13px var(--font); max-width: 420px; }
 .toast-ok { border-left-color: var(--ok); }
 .toast-error { border-left-color: var(--danger); }
 
-/* File-type icons (src/ui/icons.ts): sized by the surrounding font-size. */
+/* Built-in file-type icons (src/ui/icons.ts): sized by the surrounding font-size. */
 .ico { width: 1.15em; height: 1.15em; display: inline-block; vertical-align: -0.2em; flex: none; overflow: visible; }
+/* Windows icons keep their exact pixel size. */
+.sico { display: inline-block; vertical-align: middle; flex: none; object-fit: contain; }
+/* Segoe Fluent Icons glyphs */
+:where(.fl) { font: normal 16px/1 var(--icons); display: inline-grid; place-items: center; flex: none; -webkit-font-smoothing: antialiased; }

@@ -42,6 +42,7 @@ export interface Crumb {
 
 /** "C:\Users\me" -> [C:, Users, me] with cumulative paths. Handles UNC roots. */
 export function crumbs(p: string): Crumb[] {
+  if (isPage(p)) return [{ label: PAGES[p], path: p }];
   const norm = p.replace(/\//g, "\\");
   const out: Crumb[] = [];
   let rest: string;
@@ -49,14 +50,14 @@ export function crumbs(p: string): Crumb[] {
   if (norm.startsWith("\\\\")) {
     const parts = norm.slice(2).split(SEP_RE).filter(Boolean);
     const root = "\\\\" + parts.slice(0, 2).join("\\");
-    out.push({ label: root, path: root });
+    out.push({ label: "Network", path: "network:" }, { label: root, path: root });
     acc = root;
     rest = parts.slice(2).join("\\");
   } else {
     const m = /^([A-Za-z]:)\\?/.exec(norm);
     if (m) {
       acc = m[1] + "\\";
-      out.push({ label: m[1], path: acc });
+      out.push({ label: "This PC", path: "thispc:" }, { label: titleFor(acc), path: acc });
       rest = norm.slice(m[0].length);
     } else {
       acc = "";
@@ -71,8 +72,32 @@ export function crumbs(p: string): Crumb[] {
   return out;
 }
 
+/** Built-in pages that aren't folders. */
+export const PAGES: Record<string, string> = {
+  "home:": "Home", "thispc:": "This PC", "gallery:": "Gallery", "recycle:": "Recycle Bin", "network:": "Network",
+};
+export const isPage = (p: string) => p in PAGES;
+/** `\\\\server` (no share): listed through the shell, not the filesystem. */
+export const isServer = (p: string) => /^\\\\[^\\]+\\?$/.test(p);
+/** Shell icon names for the pages. */
+export const PAGE_ICON: Record<string, [string, string]> = {
+  "home:": ["shell:::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}", "p-home"],
+  "thispc:": ["shell:MyComputerFolder", "p-desktop"],
+  "gallery:": ["shell:::{E88865EA-0E1C-4E20-9AA6-EDCD0212C87C}", "p-pictures"],
+  "recycle:": ["shell:RecycleBinFolder", "p-recycle"],
+  "network:": ["shell:NetworkPlacesFolder", "p-network"],
+};
+
+const driveNames = new Map<string, string>();
+export function setDriveNames(drives: { path: string; name: string }[]): void {
+  for (const d of drives) driveNames.set(pathKey(d.path), d.name);
+}
+
 /** Short tab title for a path. */
 export function titleFor(p: string): string {
+  if (isPage(p)) return PAGES[p];
+  const drive = driveNames.get(pathKey(p));
+  if (drive) return drive;
   if (/^[A-Za-z]:\\?$/.test(p)) return p.slice(0, 2);
   return basename(p);
 }

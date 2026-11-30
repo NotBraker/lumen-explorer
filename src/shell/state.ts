@@ -2,7 +2,7 @@
 // lives in the controller and is released when the tab is deactivated.
 
 import type { GroupBy, SortKey } from "./sort";
-import type { ViewMode } from "./filelist";
+import { ICON_STEPS, type ColId, type ViewMode } from "./views";
 import { load, save } from "./store";
 
 export interface SearchState {
@@ -23,7 +23,10 @@ export interface Tab {
   sortKey: SortKey;
   sortAsc: boolean;
   groupBy: GroupBy;
+  groupDesc: boolean;
   filter: string;
+  /** Column filters: grouping -> allowed labels. */
+  colFilter: Map<GroupBy, Set<string>>;
   collapsed: Set<string>;
   search: SearchState | null;
 }
@@ -51,7 +54,9 @@ export function makeTab(path: string, from?: Partial<PersistedTab>): Tab {
     sortKey: from?.sortKey ?? "name",
     sortAsc: from?.sortAsc ?? true,
     groupBy: from?.groupBy ?? "none",
+    groupDesc: false,
     filter: "",
+    colFilter: new Map(),
     collapsed: new Set(),
     search: null,
   };
@@ -80,51 +85,118 @@ export interface Settings {
   /** Settings schema version (migrations in loadSettings). */
   v: number;
   view: ViewMode;
+  /** Icon size of the "icons" view (one of ICON_STEPS). */
+  iconPx: number;
   thumbs: boolean;
   /** Lazily compute folder sizes for visible folders. */
   folderSizes: boolean;
-  /** Grid tile size step (index into TILE_STEPS). */
-  tileStep: number;
   /** Details row density: 0 compact, 1 normal, 2 comfy. */
   density: number;
   /** Sidebar "Recent" section expanded. */
   recentOpen: boolean;
   showHidden: boolean;
-  previewOn: boolean;
+  showSystem: boolean;
+  showExt: boolean;
+  checkboxes: boolean;
+  navOn: boolean;
+  /** Right-hand pane. */
+  pane: "off" | "details" | "preview";
+  /** Pane the toolbar button brings back. */
+  lastPane: "details" | "preview";
   previewW: number;
   sidebarW: number;
   pinned: string[];
+  columns: ColId[];
+  iconSet: "windows" | "lumen";
+  openTo: "home:" | "thispc:";
+  singleClick: boolean;
+  confirmDelete: boolean;
+  restoreTabs: boolean;
+  fullPathTitle: boolean;
+  showRecentFiles: boolean;
+  expandToFolder: boolean;
+  /** Use Windows' own Properties window. */
+  nativeProps: boolean;
 }
 
-const SETTINGS_V = 2;
+const SETTINGS_V = 3;
 
 const DEFAULTS: Settings = {
   v: SETTINGS_V,
   view: "details",
+  iconPx: 96,
   thumbs: true,
   folderSizes: false,
-  tileStep: 1,
   density: 1,
-  recentOpen: true,
+  recentOpen: false,
   showHidden: false,
-  previewOn: true,
-  previewW: 320,
-  sidebarW: 220,
+  showSystem: false,
+  showExt: true,
+  checkboxes: false,
+  navOn: true,
+  pane: "details",
+  lastPane: "details",
+  previewW: 300,
+  sidebarW: 190,
   pinned: [],
+  columns: ["name", "modified", "type", "size"],
+  iconSet: "windows",
+  openTo: "home:",
+  singleClick: false,
+  confirmDelete: false,
+  restoreTabs: true,
+  fullPathTitle: false,
+  showRecentFiles: true,
+  expandToFolder: false,
+  nativeProps: true,
 };
 
 export function loadSettings(): Settings {
-  const s = { ...DEFAULTS, ...load<Partial<Settings>>("settings", {}) };
-  if (s.view !== "details" && s.view !== "grid") s.view = "details";
-  if (!Array.isArray(s.pinned)) s.pinned = [];
-  if (!(s.v >= 2)) {
-    // v2: shell thumbnails are cheap now, so they're on by default for everyone
-    s.thumbs = true;
+  const raw = load<Partial<Settings> & { previewOn?: boolean; view?: string }>("settings", {});
+  const s = { ...DEFAULTS, ...raw } as Settings;
+  if (!((raw.v ?? 0) >= 3)) {
+    // v3: Explorer layout. The old grid became "large icons"; the preview pane keeps its state.
+    if ((raw.view as string) === "grid") s.view = "icons";
+    if (raw.v !== undefined) s.pane = raw.previewOn === false ? "off" : "preview";
+    if (s.pane === "preview") s.lastPane = "preview";
+    s.sidebarW = Math.max(s.sidebarW, DEFAULTS.sidebarW);
     s.v = SETTINGS_V;
   }
-  s.tileStep = clampInt(s.tileStep, 0, 4, 1);
+  if (!["icons", "small", "list", "details", "tiles", "content"].includes(s.view)) s.view = "details";
+  if (!ICON_STEPS.includes(s.iconPx)) s.iconPx = 96;
+  if (!Array.isArray(s.pinned)) s.pinned = [];
+  if (!Array.isArray(s.columns) || s.columns[0] !== "name") s.columns = [...DEFAULTS.columns];
   s.density = clampInt(s.density, 0, 2, 1);
   return s;
+}
+
+// ---- per-folder views (Explorer remembers how you look at each folder) ---------
+
+export interface FolderView {
+  view: ViewMode;
+  iconPx: number;
+  sortKey: SortKey;
+  sortAsc: boolean;
+  groupBy: GroupBy;
+  groupDesc: boolean;
+}
+const VIEWS_MAX = 400;
+let views = load<Record<string, FolderView>>("views", {});
+
+export function folderView(key: string): FolderView | undefined {
+  return views[key] ?? views["*"];
+}
+export function setFolderView(key: string, v: FolderView): void {
+  delete views[key];
+  views[key] = v;
+  const keys = Object.keys(views);
+  if (keys.length > VIEWS_MAX) delete views[keys.find((k) => k !== "*")!];
+  save("views", views);
+}
+/** Apply one view to every folder, or forget all of them. */
+export function resetFolderViews(all?: FolderView): void {
+  views = all ? { "*": all } : {};
+  save("views", views);
 }
 
 export function saveSettings(s: Settings): void {

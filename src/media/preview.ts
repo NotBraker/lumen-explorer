@@ -34,8 +34,7 @@ export function createPreviewPane(container: HTMLElement): PreviewPane {
 
   const renderEmpty = () => {
     root.append(el("div", { class: "lm-preview-empty" },
-      el("div", { class: "lm-preview-empty-glyph" }, "👁"),
-      el("div", {}, "Select a file to preview")));
+      el("div", {}, "Select a file to preview.")));
   };
 
   const metaBlock = (entry: Entry) => {
@@ -56,7 +55,7 @@ export function createPreviewPane(container: HTMLElement): PreviewPane {
     if (entry.isDir) {
       root.append(
         el("div", { class: "lm-preview-folder" },
-          el("div", { class: "lm-preview-folder-glyph" }, entryIcon(entry)),
+          el("div", { class: "lm-preview-folder-glyph" }, entryIcon(entry, 64)),
           el("div", { class: "lm-hint" }, "Double-click or press Enter to open")),
         metaBlock(entry));
       return;

@@ -1,6 +1,8 @@
 // File-type icons as one inline SVG sprite. Every row references a <symbol> via
 // <use>, so 100k rows cost no extra parsing or image decoding.
 
+import { api, type Entry } from "../api";
+
 const NS = "http://www.w3.org/2000/svg";
 
 // ---- shapes (32x32 viewBox) -------------------------------------------------
@@ -66,6 +68,8 @@ const PLACES: Record<string, string> = {
   "p-videos": `<rect x="4" y="7" width="24" height="18" rx="3" ${S("#a78bfa")}/><path d="M13.5 11.8v8.4l7-4.2z" fill="#a78bfa"/>`,
   "p-drive": `<rect x="3.5" y="9" width="25" height="14" rx="3" ${S("#94a3b8")}/><path d="M8 18.5h7" ${S("#94a3b8")}/><circle cx="23" cy="16" r="1.6" fill="#34d399"/>`,
   "p-search": `<circle cx="14" cy="14" r="8" ${S("#94a3b8")}/><path d="M20 20l7 7" ${S("#94a3b8")}/>`,
+  "p-recycle": `<path d="M7 9h18M12 9V6h8v3M9 9l1.5 18h11L23 9" ${S("#94a3b8")}/>`,
+  "p-network": `<rect x="5" y="5" width="22" height="15" rx="2" ${S("#38bdf8")}/><path d="M16 20v6M9 27h14" ${S("#38bdf8")}/>`,
   "p-star": `<path d="M16 4.5l3.4 7 7.6 1.1-5.5 5.4 1.3 7.6L16 22l-6.8 3.6 1.3-7.6L5 12.6l7.6-1.1z" fill="#fbbf24"/>`,
 };
 
@@ -180,6 +184,58 @@ export function iconId(ext: string, isDir: boolean, name = ""): string {
   return BY_EXT.get(ext) ?? (CODE_EXT.has(ext) ? "i-code" : "i-file");
 }
 
+// ---- Windows icons ----------------------------------------------------------
+
+
+/** "windows" = the icons Explorer shows, straight from the shell; "lumen" = the built-in set. */
+let iconSet: "windows" | "lumen" = "windows";
+export const setIconSet = (s: "windows" | "lumen") => (iconSet = s);
+export const nativeIcons = () => iconSet === "windows" && !(import.meta.env.DEV && !("isTauri" in window));
+
+/** Types whose icon differs per file. */
+const OWN_ICON = new Set(["exe", "lnk", "ico", "url", "cur", "ani", "msc", "scr", "appref-ms", "library-ms", "cpl", "theme"]);
+
+/** Shell icon name for an entry: per-file only where Windows does that too. */
+export function shellIconName(e: Pick<Entry, "ext" | "isDir" | "path" | "attrs">): string {
+  if (e.isDir) return (e.attrs & 5) !== 0 || /^([a-z]:\\?$|\\\\)/i.test(e.path) ? e.path : "dir:";
+  return OWN_ICON.has(e.ext) ? e.path : "ext:" + e.ext;
+}
+
+/** `<img>` with a shell icon, falling back to a sprite symbol when Windows has none. */
+export function shellIcon(name: string, px: number, fallback = "i-file"): HTMLElement | SVGSVGElement {
+  if (!nativeIcons()) return iconEl(fallback);
+  const img = document.createElement("img");
+  img.className = "sico";
+  img.alt = "";
+  img.draggable = false;
+  img.width = img.height = px;
+  img.src = api.iconUrl(name, Math.round(px * (window.devicePixelRatio || 1)));
+  let retried = false;
+  img.addEventListener("error", () => {
+    if (retried) {
+      img.replaceWith(iconEl(fallback));
+      return;
+    }
+    // a busy worker queue is transient: one more try before the built-in icon
+    retried = true;
+    const src = img.src;
+    setTimeout(() => (img.src = src + "&r=1"), 1200);
+  });
+  return img;
+}
+
+/** Points a recycled container at the right icon for `e`, touching the DOM only on change. */
+export function setEntryIcon(host: HTMLElement, e: Entry, px: number): void {
+  const fb = iconId(e.ext, e.isDir, e.name);
+  const name = nativeIcons() ? shellIconName(e) : fb;
+  const key = name + "|" + px;
+  if (host.dataset.ico !== key) {
+    host.dataset.ico = key;
+    host.replaceChildren(nativeIcons() ? shellIcon(name, px, fb) : iconEl(fb));
+  }
+  host.classList.toggle("is-link", e.ext === "lnk" || e.ext === "url");
+}
+
 let installed = false;
 /** Injects the sprite once. Call before rendering any icon. */
 export function installIcons(): void {
@@ -213,6 +269,6 @@ export function setIcon(host: HTMLElement, id: string): void {
 }
 
 /** Icon for an entry, convenience for one-off renders. */
-export function entryIcon(e: { ext: string; isDir: boolean; name: string }, cls = ""): SVGSVGElement {
-  return iconEl(iconId(e.ext, e.isDir, e.name), cls);
+export function entryIcon(e: Entry, px = 16): HTMLElement | SVGSVGElement {
+  return nativeIcons() ? shellIcon(shellIconName(e), px, iconId(e.ext, e.isDir, e.name)) : iconEl(iconId(e.ext, e.isDir, e.name));
 }

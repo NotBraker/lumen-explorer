@@ -2,12 +2,13 @@
 // Imported dynamically from main.ts behind `import.meta.env.DEV && !__TAURI_INTERNALS__`,
 // so it is tree-shaken out of production builds.
 
-import { mockConvertFileSrc, mockIPC } from "@tauri-apps/api/mocks";
+import { mockConvertFileSrc, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import type { DirListing, DirSize, Entry, Place, Properties } from "../api";
 
 /** Files added by `__devBump()` (simulates changes for the live-refresh watcher). */
 let bumped = 0;
+let clip = { paths: [] as string[], cut: false };
 let watched = "";
 
 const HOME = "C:\\Users\\dev";
@@ -48,7 +49,7 @@ function listing(path: string, showHidden: boolean): DirListing {
   const now = Date.now();
   for (let i = 0; i < nDirs; i++) {
     const name = i < dirNames.length ? dirNames[i] : `Folder ${i}`;
-    entries.push({ name, path: join(path, name), isDir: true, size: 0, modified: now - Math.floor(r() * 400) * DAY, ext: "", hidden: false });
+    entries.push({ name, path: join(path, name), isDir: true, size: 0, modified: now - Math.floor(r() * 400) * DAY, ext: "", hidden: false, created: now - 500 * DAY, accessed: now, attrs: 32 });
   }
   for (let i = 0; i < nFiles; i++) {
     const ext = EXTS[Math.floor(r() * EXTS.length)];
@@ -63,12 +64,15 @@ function listing(path: string, showHidden: boolean): DirListing {
       modified: now - Math.floor(r() * r() * 900 * DAY),
       ext,
       hidden,
+      created: now - 400 * DAY,
+      accessed: now,
+      attrs: hidden ? 34 : 32,
     });
   }
   if (path.toLowerCase() === watched.toLowerCase()) {
     for (let i = 1; i <= bumped; i++) {
       const name = `new_file_${i}.txt`;
-      entries.push({ name, path: join(path, name), isDir: false, size: i * 1000, modified: now, ext: "txt", hidden: false });
+      entries.push({ name, path: join(path, name), isDir: false, size: i * 1000, modified: now, ext: "txt", hidden: false, created: now - 500 * DAY, accessed: now, attrs: 32 });
     }
   }
   return { path, parent: parentOf(path), entries };
@@ -76,6 +80,7 @@ function listing(path: string, showHidden: boolean): DirListing {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+mockWindows("main");
 mockConvertFileSrc("windows");
 // dev console helper: add a file to the watched folder and fire "dir-changed"
 (window as unknown as { __devBump: () => void }).__devBump = () => {
@@ -123,10 +128,50 @@ mockIPC(async (cmd, payload) => {
       return join(parentOf(p) ?? p, String(a.newName));
     }
     case "delete_to_trash":
-    case "copy_entries":
-    case "move_entries":
       await sleep(150);
       return { done: (a.paths as string[]).length, failed: [] };
+    case "file_op": {
+      await sleep(150);
+      const items = a.items as { from: string; dest?: string; name?: string }[];
+      return { done: items.map((i) => ({ from: i.from, to: join(i.dest ?? HOME, i.name ?? i.from.split("\\").pop()!) })), failed: [], aborted: false };
+    }
+    case "clip_set":
+      clip = { paths: a.paths as string[], cut: !!a.cut };
+      return null;
+    case "clip_get":
+      return clip;
+    case "type_names":
+      return (a.exts as string[]).map((x) => ({ "/": "File folder", "": "File", txt: "Text Document", png: "PNG File", jpg: "JPG File", exe: "Application", zip: "Compressed (zipped) Folder", pdf: "PDF Document", md: "Markdown Source File", mp4: "MP4 Video" } as Record<string, string>)[x] ?? x.toUpperCase() + " File");
+    case "home_items": {
+      const l = listing(HOME, false).entries;
+      const named = ["Desktop", "Downloads", "Documents", "Pictures", "Music", "Videos"].map((n) => ({ entry: { ...l[0], name: n, path: HOME + "\\" + n }, pinned: true }));
+      return [...named, ...l.filter((e) => !e.isDir).slice(0, 12).map((entry) => ({ entry, pinned: false }))];
+    }
+    case "drives":
+      return [{ path: "C:\\", kind: "Local Disk", fs: "NTFS", total: 999e9, free: 101e9 }, { path: "D:\\", kind: "Local Disk", fs: "NTFS", total: 2e12, free: 63e9 }];
+    case "item_details":
+      return [{ label: "Date created", value: "1/2/2026 3:04 PM" }, { label: "Dimensions", value: "1920 x 1080" }];
+    case "item_props":
+      return (a.paths as string[]).map(() => (a.names as string[]).map(() => "1920 x 1080"));
+    case "recycle_list":
+      return listing(HOME, false).entries.slice(6, 20).map((entry) => ({ entry: { ...entry, path: "C:\\$Recycle.Bin\\S-1\\$R" + entry.name }, original: entry.path, deleted: Date.now() }));
+    case "new_templates":
+      return [{ ext: "bmp", name: "Bitmap image" }, { ext: "rtf", name: "Rich Text Document" }, { ext: "txt", name: "Text Document" }];
+    case "open_with_list":
+      return [{ name: "Notepad", id: "notepad" }, { name: "Paint", id: "mspaint" }];
+    case "resolve_input":
+      return /\.[a-z0-9]{2,4}$/i.test(String(a.text)) ? { path: HOME, file: String(a.text), launched: false } : { path: String(a.text), file: null, launched: false };
+    case "system_look":
+      return { build: 22631, accentDark: "#60cdff", accentLight: "#005fb8" };
+    case "recycle_restore":
+    case "shell_list":
+    case "create_shortcuts":
+      return [];
+    case "create_file":
+      return join(String(a.parent), String(a.name));
+    case "startup_path":
+    case "link_target":
+      return null;
     case "undo_last":
       return { done: 0, failed: [] };
     case "watch_dir":
@@ -173,6 +218,7 @@ mockIPC(async (cmd, payload) => {
       console.info("[devmock]", cmd, a);
       return null;
     default:
+      if (cmd.startsWith("plugin:window|")) return /is_/.test(cmd) ? false : null;
       console.warn("[devmock] unhandled", cmd, a);
       throw `devmock: ${cmd} not mocked`;
   }

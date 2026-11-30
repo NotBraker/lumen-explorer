@@ -512,46 +512,158 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn zip_time_ms(dt: Option<zip::DateTime>) -> i64 {
-    let Some(dt) = dt else { return 0 };
-    let (y, mo, d) = (dt.year() as i64, dt.month() as i64, dt.day() as i64);
-    if !(1980..=2107).contains(&y) || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
-        return 0;
-    }
-    let (h, mi, s) = (dt.hour() as i64, dt.minute() as i64, dt.second() as i64);
-    if h > 23 || mi > 59 || s > 60 {
+/// MS-DOS date/time (as stored in zip headers) to ms since epoch; 0 if invalid.
+fn zip_time_ms(date: u16, time: u16) -> i64 {
+    let (y, mo, d) = (1980 + (date >> 9) as i64, ((date >> 5) & 0xF) as i64, (date & 0x1F) as i64);
+    let (h, mi, s) = ((time >> 11) as i64, ((time >> 5) & 0x3F) as i64, ((time & 0x1F) * 2) as i64);
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&mo) || d < 1 || d > month_days[mo as usize - 1] || h > 23 || mi > 59 || s > 60 {
         return 0;
     }
     // DOS times carry no zone; treated as UTC (best effort).
-    (days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s) * 1000
+    (days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s.min(58)) * 1000
+}
+
+/// Code page 437 (the zip default for names without the UTF-8 flag), bytes 0x80..=0xFF.
+const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
+
+/// Entry name: UTF-8 when valid, else CP437 (what the zip crate and most tools do).
+fn zip_name(raw: &[u8]) -> String {
+    match std::str::from_utf8(raw) {
+        Ok(s) => s.to_string(),
+        Err(_) => raw
+            .iter()
+            .map(|&b| if b < 0x80 { b as char } else { CP437_HIGH.chars().nth((b - 0x80) as usize).unwrap_or('?') })
+            .collect(),
+    }
+}
+
+/// CRC-32 (IEEE), bitwise; only used on short entry names.
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+fn le16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+fn le32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+fn le64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// Reads the central directory bytes and the entry count. Handles ZIP64 and data
+/// prepended to the archive (self-extractors): positions are taken relative to the EOCD.
+fn zip_central_dir(f: &mut fs::File) -> Result<(Vec<u8>, u64), &'static str> {
+    const IO: &str = "cannot read the file";
+    let len = f.seek(SeekFrom::End(0)).map_err(|_| IO)?;
+    if len < 22 {
+        return Err("file is too small");
+    }
+    // EOCD: 22 bytes + a comment of up to 65535 bytes, at the very end.
+    let tail_len = len.min(22 + 65_535);
+    let tail_start = len - tail_len;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.seek(SeekFrom::Start(tail_start)).and_then(|_| f.read_exact(&mut tail)).map_err(|_| IO)?;
+    let eocd = (0..=tail.len() - 22)
+        .rev()
+        .find(|&i| tail[i..i + 4] == *b"PK\x05\x06" && i + 22 + le16(&tail, i + 20).unwrap_or(0) as usize <= tail.len())
+        .ok_or("end of central directory not found")?;
+    let mut count = le16(&tail, eocd + 10).unwrap_or(0) as u64;
+    let mut cd_size = le32(&tail, eocd + 12).unwrap_or(0) as u64;
+    let mut cd_offset = le32(&tail, eocd + 16).unwrap_or(0) as u64;
+    // The central directory ends where its trailer starts.
+    let mut cd_end = tail_start + eocd as u64;
+
+    // A ZIP64 locator right before the EOCD points at the ZIP64 EOCD record.
+    if eocd >= 20 && tail[eocd - 20..eocd - 16] == *b"PK\x06\x07" {
+        const BAD64: &str = "invalid ZIP64 header";
+        let rec_off = le64(&tail, eocd - 12).ok_or(BAD64)?;
+        // The record (56 bytes, no extensible data in practice) normally ends at the locator;
+        // the difference is data prepended to the archive.
+        let rec_end = tail_start + eocd as u64 - 20;
+        let shift = rec_end.checked_sub(56).and_then(|s| s.checked_sub(rec_off)).unwrap_or(0);
+        let mut rec = [0u8; 56];
+        f.seek(SeekFrom::Start(rec_off + shift)).and_then(|_| f.read_exact(&mut rec)).map_err(|_| BAD64)?;
+        if rec[..4] != *b"PK\x06\x06" {
+            return Err(BAD64);
+        }
+        count = le64(&rec, 32).ok_or(BAD64)?;
+        cd_size = le64(&rec, 40).ok_or(BAD64)?;
+        cd_offset = le64(&rec, 48).ok_or(BAD64)?;
+        cd_end = rec_off + shift;
+    }
+    let cd_start = cd_end.checked_sub(cd_size).ok_or("central directory out of range")?;
+    // The declared offset can only be smaller (by the size of prepended data).
+    if cd_offset > cd_start || cd_size > 1 << 30 {
+        return Err("central directory out of range");
+    }
+    let mut cd = vec![0u8; cd_size as usize];
+    f.seek(SeekFrom::Start(cd_start)).and_then(|_| f.read_exact(&mut cd)).map_err(|_| IO)?;
+    Ok((cd, count))
 }
 
 pub fn list_zip(path: &str, max_entries: u32) -> Result<ZipListing, String> {
     let p = normalize(path)?;
-    let f = fs::File::open(&p).map_err(|e| format!("Cannot open file: {e}"))?;
-    let mut ar = zip::ZipArchive::new(std::io::BufReader::new(f)).map_err(|e| format!("Not a readable zip archive: {e}"))?;
+    let mut f = fs::File::open(&p).map_err(|e| format!("Cannot open file: {e}"))?;
+    let bad = |e: &str| format!("Not a readable zip archive: {e}");
+    let (cd, count) = zip_central_dir(&mut f).map_err(bad)?;
     let max = if max_entries == 0 { 20_000 } else { (max_entries as usize).min(200_000) };
-    let mut entries = Vec::with_capacity(ar.len().min(max));
+    let mut entries = Vec::with_capacity((count as usize).min(max));
     let mut total_size = 0u64;
-    for i in 0..ar.len() {
-        let Ok(zf) = ar.by_index_raw(i) else { continue };
-        total_size = total_size.saturating_add(zf.size());
-        if entries.len() < max {
-            let name = match zf.name() {
-                Ok(n) => n.into_owned(),
-                Err(_) => String::from_utf8_lossy(zf.name_raw()).into_owned(),
+    let mut at = 0usize;
+    for _ in 0..count {
+        let h = cd.get(at..at + 46).ok_or_else(|| bad("truncated central directory"))?;
+        if h[..4] != *b"PK\x01\x02" {
+            return Err(bad("invalid central directory header"));
+        }
+        let field = |o: usize| le16(h, o).unwrap_or(0);
+        let (name_len, extra_len, comment_len) = (field(28) as usize, field(30) as usize, field(32) as usize);
+        let mut compressed_size = le32(h, 20).unwrap_or(0) as u64;
+        let mut size = le32(h, 24).unwrap_or(0) as u64;
+        let (date, time) = (field(14), field(12));
+        let var = cd.get(at + 46..at + 46 + name_len + extra_len).ok_or_else(|| bad("truncated central directory"))?;
+        let (mut name_raw, extra) = var.split_at(name_len);
+        // Extra fields: ZIP64 sizes (0x0001) and the Info-ZIP Unicode path (0x7075).
+        let mut i = 0;
+        while let (Some(id), Some(n)) = (le16(extra, i), le16(extra, i + 2)) {
+            let Some(data) = extra.get(i + 4..i + 4 + n as usize) else { break };
+            if id == 0x0001 {
+                let mut o = 0;
+                if size == 0xFFFF_FFFF {
+                    size = le64(data, o).unwrap_or(size);
+                    o += 8;
+                }
+                if compressed_size == 0xFFFF_FFFF {
+                    compressed_size = le64(data, o).unwrap_or(compressed_size);
+                }
+            } else if id == 0x7075
+                && data.len() > 5
+                && data[0] == 1
+                && le32(data, 1) == Some(crc32(name_raw))
+                && std::str::from_utf8(&data[5..]).is_ok()
+            {
+                name_raw = &data[5..];
             }
-            .replace('\\', "/");
-            entries.push(ZipEntry {
-                is_dir: zf.is_dir() || name.ends_with('/'),
-                name,
-                size: zf.size(),
-                compressed_size: zf.compressed_size(),
-                modified: zip_time_ms(zf.last_modified()),
-            });
+            i += 4 + n as usize;
+        }
+        at += 46 + name_len + extra_len + comment_len;
+        total_size = total_size.saturating_add(size);
+        if entries.len() < max {
+            let name = zip_name(name_raw).replace('\\', "/");
+            entries.push(ZipEntry { is_dir: name.ends_with('/'), name, size, compressed_size, modified: zip_time_ms(date, time) });
         }
     }
-    Ok(ZipListing { truncated: ar.len() > max, entries, total_size })
+    Ok(ZipListing { truncated: count > max as u64, entries, total_size })
 }
 
 // ---------------------------------------------------------------------------
@@ -891,6 +1003,68 @@ mod tests {
         assert_eq!(l.total_size, 12);
         t.write("bad.zip", b"not a zip");
         assert!(list_zip(&t.s("bad.zip"), 0).is_err());
+    }
+
+    /// The hand-written central-directory reader agrees with the zip crate.
+    #[test]
+    fn zip_listing_matches_zip_crate() {
+        use std::io::Write;
+        fn reference(bytes: &[u8]) -> Vec<(String, u64, u64, bool)> {
+            let mut ar = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            (0..ar.len())
+                .map(|i| {
+                    let f = ar.by_index_raw(i).unwrap();
+                    (f.name().unwrap().replace('\\', "/"), f.size(), f.compressed_size(), f.is_dir())
+                })
+                .collect()
+        }
+        fn ours(t: &TempDir, file: &str, bytes: &[u8]) -> Vec<(String, u64, u64, bool)> {
+            t.write(file, bytes);
+            let l = list_zip(&t.s(file), 200_000).unwrap();
+            assert!(!l.truncated);
+            l.entries.into_iter().map(|e| (e.name, e.size, e.compressed_size, e.is_dir)).collect()
+        }
+        let t = TempDir::new();
+        let build = |n: usize, large: bool, comment: &str| {
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .large_file(large);
+            w.add_directory("d\\", opts).unwrap();
+            w.start_file("aXb.txt", opts).unwrap();
+            w.write_all(b"cp437").unwrap();
+            w.start_file("ünï/cödé.txt", opts).unwrap();
+            w.write_all(b"utf8").unwrap();
+            for i in 0..n {
+                w.start_file(format!("f{i}"), opts).unwrap();
+            }
+            w.set_comment(comment).unwrap();
+            w.finish().unwrap().into_inner()
+        };
+
+        // CP437 name (no UTF-8 flag): 0x82 = 'é'.
+        let mut cp = build(0, false, "a comment PK\u{5}\u{6}");
+        for i in 0..cp.len() - 7 {
+            if &cp[i..i + 7] == b"aXb.txt" {
+                cp[i + 1] = 0x82;
+            }
+        }
+        let r = ours(&t, "cp.zip", &cp);
+        assert_eq!(r, reference(&cp));
+        assert_eq!(r[1].0, "a\u{e9}b.txt");
+        assert!(r[0].3 && r[0].0 == "d/");
+
+        // ZIP64 extra fields.
+        let z = build(3, true, "");
+        assert_eq!(ours(&t, "z64.zip", &z), reference(&z));
+
+        // ZIP64 end of central directory (> 65535 entries), with data prepended (self-extractor).
+        let big = build(70_000, false, "");
+        let mut sfx = b"MZ fake stub".repeat(100);
+        sfx.extend_from_slice(&big);
+        let r = ours(&t, "big.zip", &sfx);
+        assert_eq!(r.len(), 70_003);
+        assert_eq!(r, reference(&big));
     }
 
     #[test]

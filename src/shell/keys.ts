@@ -33,6 +33,7 @@ const BLOCK_DEFAULT = new Set([
   "ctrl+shift+n", "ctrl+shift+a", "ctrl+u", "ctrl+j", "ctrl+h", "f7", "ctrl+d",
   // zoom (we zoom tiles, never the page) and our own v2 shortcuts
   "ctrl+=", "ctrl++", "ctrl+shift++", "ctrl+shift+=", "ctrl+-", "ctrl+shift+_", "ctrl+0",
+  "ctrl+e", "ctrl+y", "ctrl+z", "f6", "f10", "shift+f10", "f11", "f12", "ctrl+shift+i", "ctrl+shift+c", "ctrl+f4", "alt+p", "alt+d",
   "ctrl+k", "ctrl+shift+p", "ctrl+shift+e", "ctrl+shift+q", "ctrl+`", "alt+enter",
 ]);
 
@@ -46,7 +47,7 @@ export function installKeys(
   window.addEventListener("keydown", (e) => {
     const combo = comboOf(e);
     const handledElsewhere = e.defaultPrevented; // a widget / overlay consumed it
-    if (BLOCK_DEFAULT.has(combo)) e.preventDefault();
+    if (BLOCK_DEFAULT.has(combo) && !(isTyping(e.target) && (combo === "ctrl+z" || combo === "ctrl+y"))) e.preventDefault();
     if (handledElsewhere) return;
     // modal overlays (viewer, AI Sort, our dialogs) own the keyboard
     if (document.querySelector('[aria-modal="true"]')) return;

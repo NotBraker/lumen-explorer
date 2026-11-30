@@ -3,16 +3,38 @@
 
 import type { Entry } from "../api";
 import { extsOf, kindOf, KIND_LABEL, type Kind } from "../kinds";
+import { typeName } from "./types";
 
-export type SortKey = "name" | "kind" | "ext" | "size" | "modified";
-export type GroupBy = "none" | "kind" | "date" | "size";
+export type SortKey = "name" | "modified" | "type" | "size" | "created" | "accessed" | "ext" | "kind" | "original" | "deleted";
+export type GroupBy = "none" | "name" | "date" | "type" | "size" | "created" | "kind";
 
 export const SORT_LABEL: Record<SortKey, string> = {
-  name: "Name", kind: "Kind", ext: "Extension", size: "Size", modified: "Date modified",
+  name: "Name", modified: "Date modified", type: "Type", size: "Size", created: "Date created", accessed: "Date accessed",
+  ext: "File extension", kind: "Kind", original: "Original Location", deleted: "Date Deleted",
 };
 export const GROUP_LABEL: Record<GroupBy, string> = {
-  none: "None", kind: "Kind", date: "Date modified", size: "Size",
+  none: "(None)", name: "Name", date: "Date modified", type: "Type", size: "Size", created: "Date created", kind: "Kind",
 };
+
+/** Text sort keys other than the name; null for numeric ones. */
+function textKey(key: SortKey): ((e: Entry) => string) | null {
+  switch (key) {
+    case "type": return typeName;
+    case "ext": return (e) => e.ext;
+    case "kind": return (e) => KIND_LABEL[kindOf(e.ext, e.isDir)];
+    case "original": return (e) => e.original ?? "";
+    default: return null;
+  }
+}
+function numberKey(key: SortKey, sizeOf: SizeOf): (e: Entry) => number {
+  switch (key) {
+    case "size": return sizeOf;
+    case "created": return (e) => e.created;
+    case "accessed": return (e) => e.accessed;
+    case "deleted": return (e) => e.deleted ?? 0;
+    default: return (e) => e.modified;
+  }
+}
 
 export interface GroupHeader {
   header: true;
@@ -41,29 +63,19 @@ function comparator(key: SortKey, asc: boolean, sizeOf: SizeOf): Cmp {
   const d = asc ? 1 : -1;
   const name = (a: Entry, b: Entry) => collator.compare(a.name, b.name);
   let inner: Cmp;
-  switch (key) {
-    case "name":
-      inner = (a, b) => d * name(a, b);
-      break;
-    case "size":
-      inner = (a, b) => {
-        const x = sizeOf(a), y = sizeOf(b);
-        return x === y ? name(a, b) : x < y ? -d : d;
-      };
-      break;
-    case "modified":
-      inner = (a, b) => (a.modified === b.modified ? name(a, b) : a.modified < b.modified ? -d : d);
-      break;
-    case "ext":
-      inner = (a, b) => (a.ext === b.ext ? name(a, b) : d * collator.compare(a.ext, b.ext));
-      break;
-    case "kind":
-      inner = (a, b) => {
-        const ka = KIND_LABEL[kindOf(a.ext, a.isDir)];
-        const kb = KIND_LABEL[kindOf(b.ext, b.isDir)];
-        return ka === kb ? name(a, b) : d * collator.compare(ka, kb);
-      };
-      break;
+  const text = textKey(key);
+  if (key === "name") inner = (a, b) => d * name(a, b);
+  else if (text) {
+    inner = (a, b) => {
+      const x = text(a), y = text(b);
+      return x === y ? name(a, b) : d * collator.compare(x, y);
+    };
+  } else {
+    const num = numberKey(key, sizeOf);
+    inner = (a, b) => {
+      const x = num(a), y = num(b);
+      return x === y ? name(a, b) : x < y ? -d : d;
+    };
   }
   // Folders always first regardless of direction.
   return (a, b) => (a.isDir === b.isDir ? inner(a, b) : a.isDir ? -1 : 1);
@@ -109,15 +121,11 @@ function sortFast(entries: Entry[], key: SortKey, asc: boolean, sizeOf: SizeOf):
   }
   let num: Float64Array | null = null;
   let str: string[] | null = null;
-  if (key === "size" || key === "modified") {
-    num = new Float64Array(n);
-    for (let i = 0; i < n; i++) num[i] = key === "size" ? sizeOf(entries[i]) : entries[i].modified;
-  } else if (key === "ext" || key === "kind") {
-    str = new Array<string>(n);
-    for (let i = 0; i < n; i++) {
-      const e = entries[i];
-      str[i] = key === "ext" ? e.ext : KIND_LABEL[kindOf(e.ext, e.isDir)];
-    }
+  const text = textKey(key);
+  if (text) str = entries.map((e) => text(e).toLowerCase());
+  else if (key !== "name") {
+    const of = numberKey(key, sizeOf);
+    num = Float64Array.from(entries, of);
   }
   const nameDir = key === "name" ? d : 1;
   const idx = new Uint32Array(n);
@@ -168,6 +176,18 @@ function globToRegex(glob: string): RegExp {
 
 type Pred = (e: Entry) => boolean;
 
+/** Start of a `date:` range: today, yesterday, week, month, year. */
+function dateStart(v: string): number {
+  const n = new Date();
+  const day = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+  if (v === "today") return day;
+  if (v === "yesterday") return day - 86_400_000;
+  if (v === "week") return day - n.getDay() * 86_400_000;
+  if (v === "month") return new Date(n.getFullYear(), n.getMonth(), 1).getTime();
+  if (v === "year") return new Date(n.getFullYear(), 0, 1).getTime();
+  return Date.parse(v) || 0;
+}
+
 /** Parses the filter box: substrings, globs (`*.mp4`), `kind:video`, `ext:java,kt`, `size>10mb`. */
 export function parseFilter(q: string): Pred | null {
   const tokens = q.trim().split(/\s+/).filter(Boolean);
@@ -208,6 +228,11 @@ function tokenPred(tok: string): Pred {
   if (m) {
     const exts = new Set(parseExts(m[1]));
     return (e) => !e.isDir && exts.has(e.ext);
+  }
+  m = /^date:(.+)$/i.exec(tok);
+  if (m) {
+    const from = dateStart(m[1].toLowerCase());
+    return (e) => e.modified >= from;
   }
   m = /^size(<=|>=|<|>|=)(\d+(?:\.\d+)?)([a-z]*)$/i.exec(tok);
   if (m && m[3].toLowerCase() in UNITS) {
@@ -259,7 +284,7 @@ export function searchSpec(q: string): SearchSpec {
       exts ??= parseExts(m[1]);
       continue;
     }
-    if (/^size(<=|>=|<|>|=)/i.test(tok)) continue;
+    if (/^(size(<=|>=|<|>|=)|date:)/i.test(tok)) continue;
     m = /^\*\.([^*?.]+)$/.exec(tok);
     if (m) {
       exts ??= [m[1].toLowerCase()];
@@ -277,62 +302,73 @@ const KIND_ORDER: Kind[] = [
   "folder", "video", "audio", "image", "document", "code", "text", "archive", "executable", "font", "model3d", "game", "other",
 ];
 
+const KB = 1024, MB = 1024 ** 2, GB = 1024 ** 3;
 const SIZE_BUCKETS: [string, number][] = [
-  ["Empty", 1], ["Tiny (< 16 KB)", 16 * 1024], ["Small (< 1 MB)", 1024 ** 2],
-  ["Medium (< 128 MB)", 128 * 1024 ** 2], ["Large (< 1 GB)", 1024 ** 3], ["Huge (≥ 1 GB)", Infinity],
+  ["Empty (0 KB)", 1], ["Tiny (0 - 16 KB)", 16 * KB], ["Small (16 KB - 1 MB)", MB], ["Medium (1 - 128 MB)", 128 * MB],
+  ["Large (128 MB - 1 GB)", GB], ["Huge (1 - 4 GB)", 4 * GB], ["Gigantic (> 4 GB)", Infinity],
 ];
 
-const DATE_LABELS = ["Today", "Yesterday", "This week", "This month", "This year", "Older", "Unknown date"];
+const DATE_LABELS = ["Today", "Yesterday", "Earlier this week", "Last week", "Earlier this month", "Last month", "Earlier this year", "A long time ago", "Unspecified"];
+const NAME_LABELS = ["0 - 9", "A - H", "I - P", "Q - Z", "Other"];
 
-interface Grouper {
+export interface Grouper {
   labels: string[];
-  ids: string[];
   of: (e: Entry) => number;
 }
 
-function grouper(by: Exclude<GroupBy, "none">): Grouper {
-  if (by === "kind") {
-    const idx = new Map<Kind, number>(KIND_ORDER.map((k, i) => [k, i]));
-    return {
-      labels: KIND_ORDER.map((k) => KIND_LABEL[k]),
-      ids: KIND_ORDER.map((k) => "kind:" + k),
-      of: (e) => idx.get(kindOf(e.ext, e.isDir))!,
-    };
-  }
-  if (by === "size") {
-    const labels = ["Folders", ...SIZE_BUCKETS.map((b) => b[0])];
-    return {
-      labels,
-      ids: labels.map((l) => "size:" + l),
-      of: (e) => {
-        if (e.isDir) return 0;
-        for (let i = 0; i < SIZE_BUCKETS.length; i++) if (e.size < SIZE_BUCKETS[i][1]) return i + 1;
-        return SIZE_BUCKETS.length;
-      },
-    };
-  }
-  // date buckets, computed once per derive
+/** Date buckets, computed once per grouping. */
+function dateGrouper(get: (e: Entry) => number): Grouper {
   const now = new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const yesterday = today - 86_400_000;
-  const dow = (now.getDay() + 6) % 7; // Monday = 0
-  const week = today - dow * 86_400_000;
-  const month = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-  const year = new Date(now.getFullYear(), 0, 1).getTime();
+  const DAY = 86_400_000;
+  const week = today - now.getDay() * DAY;
+  const starts = [
+    today, today - DAY, week, week - 7 * DAY,
+    new Date(now.getFullYear(), now.getMonth(), 1).getTime(),
+    new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime(),
+    new Date(now.getFullYear(), 0, 1).getTime(),
+  ];
   return {
     labels: DATE_LABELS,
-    ids: DATE_LABELS.map((l) => "date:" + l),
     of: (e) => {
-      const m = e.modified;
-      if (m <= 0) return 6;
-      if (m >= today) return 0;
-      if (m >= yesterday) return 1;
-      if (m >= week) return 2;
-      if (m >= month) return 3;
-      if (m >= year) return 4;
-      return 5;
+      const m = get(e);
+      if (m <= 0) return 8;
+      const i = starts.findIndex((s) => m >= s);
+      return i < 0 ? 7 : i;
     },
   };
+}
+
+/** `entries` is only needed for groupings whose labels depend on the content (type). */
+export function grouper(by: Exclude<GroupBy, "none">, entries: Entry[]): Grouper {
+  switch (by) {
+    case "kind": {
+      const idx = new Map<Kind, number>(KIND_ORDER.map((k, i) => [k, i]));
+      return { labels: KIND_ORDER.map((k) => KIND_LABEL[k]), of: (e) => idx.get(kindOf(e.ext, e.isDir))! };
+    }
+    case "size":
+      return {
+        labels: [...SIZE_BUCKETS.map((b) => b[0]), "Unspecified"],
+        of: (e) => (e.isDir ? SIZE_BUCKETS.length : SIZE_BUCKETS.findIndex((b) => e.size < b[1])),
+      };
+    case "type": {
+      const labels = [...new Set(entries.map(typeName))].sort((a, b) => collator.compare(a, b));
+      const idx = new Map(labels.map((l, i) => [l, i]));
+      return { labels, of: (e) => idx.get(typeName(e)) ?? 0 };
+    }
+    case "name":
+      return {
+        labels: NAME_LABELS,
+        of: (e) => {
+          const c = e.name[0]?.normalize("NFD")[0]?.toLowerCase() ?? "";
+          return c >= "0" && c <= "9" ? 0 : c >= "a" && c <= "h" ? 1 : c >= "i" && c <= "p" ? 2 : c >= "q" && c <= "z" ? 3 : 4;
+        },
+      };
+    case "created":
+      return dateGrouper((e) => e.created);
+    case "date":
+      return dateGrouper((e) => e.modified);
+  }
 }
 
 export interface Derived {
@@ -348,12 +384,20 @@ export interface Derived {
  * Builds display rows from an already-sorted listing. Cheap: O(n), no sorting.
  * With no filter and no grouping it returns the input array itself (zero copies).
  */
-export function derive(sorted: Entry[], groupBy: GroupBy, filter: string, collapsed: Set<string>): Derived {
+export function derive(
+  sorted: Entry[],
+  groupBy: GroupBy,
+  filter: string,
+  collapsed: Set<string>,
+  groupDesc = false,
+  extra: ((e: Entry) => boolean) | null = null,
+): Derived {
   const pred = parseFilter(filter);
-  const matched = pred ? sorted.filter(pred) : sorted;
+  let matched = pred ? sorted.filter(pred) : sorted;
+  if (extra) matched = matched.filter(extra);
   if (groupBy === "none") return { rows: matched, visible: matched, matched };
 
-  const g = grouper(groupBy);
+  const g = grouper(groupBy, matched);
   const buckets: Entry[][] = g.labels.map(() => []);
   for (let i = 0; i < matched.length; i++) {
     const e = matched[i];
@@ -361,10 +405,11 @@ export function derive(sorted: Entry[], groupBy: GroupBy, filter: string, collap
   }
   const rows: Row[] = [];
   const visible: Entry[] = [];
-  for (let b = 0; b < buckets.length; b++) {
+  for (let n = 0; n < buckets.length; n++) {
+    const b = groupDesc ? buckets.length - 1 - n : n;
     const list = buckets[b];
     if (!list.length) continue;
-    const id = g.ids[b];
+    const id = groupBy + ":" + g.labels[b];
     const isCollapsed = collapsed.has(id);
     let bytes = 0;
     for (let i = 0; i < list.length; i++) bytes += list[i].size;

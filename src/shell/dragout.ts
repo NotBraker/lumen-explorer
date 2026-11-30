@@ -2,14 +2,21 @@
 // Out: an internal drag that leaves the window becomes an OS drag of the real files.
 // In: files dropped from other apps arrive through Tauri's webview drag-drop event.
 
-import { startDrag } from "@crabnebula/tauri-plugin-drag";
+import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { errMsg, toast } from "../ui/common";
 
 let nativeDragActive = false;
 
-/** Small "N items" badge used as the OS drag image (the plugin wants a PNG data URL). */
-function dragImage(label: string): string {
+interface DragImage {
+  width: number;
+  height: number;
+  /** Straight RGBA pixels, top-down, base64. */
+  rgba: string;
+}
+
+/** Small "N items" badge used as the OS drag image. */
+function dragImage(label: string): DragImage {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const c = document.createElement("canvas");
   const ctx = c.getContext("2d")!;
@@ -27,15 +34,21 @@ function dragImage(label: string): string {
   ctx.fillStyle = "#fff";
   ctx.textBaseline = "middle";
   ctx.fillText(label, 14 * dpr, h / 2, w - 28 * dpr);
-  return c.toDataURL("image/png");
+  const px = ctx.getImageData(0, 0, c.width, c.height).data;
+  let bin = "";
+  for (let i = 0; i < px.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, px.subarray(i, i + 0x8000) as unknown as number[]);
+  }
+  return { width: c.width, height: c.height, rgba: btoa(bin) };
 }
 
-/** Hands `paths` to the OS as a file drag. Other apps receive a copy. */
+/** Hands `paths` to the OS as a file drag. The target chooses copy, move or link, as with Explorer. */
 export async function startNativeDrag(paths: string[], label: string): Promise<void> {
   if (!paths.length || nativeDragActive) return;
   nativeDragActive = true;
   try {
-    await startDrag({ item: paths, icon: dragImage(label), mode: "copy" });
+    // Resolves when the OS drag ends (no-op if the mouse button was already released).
+    await invoke("start_drag", { paths, image: dragImage(label) });
   } catch (e) {
     toast(`Couldn't start the drag: ${errMsg(e)}`, "error");
   } finally {

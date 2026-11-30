@@ -1,6 +1,7 @@
 // Shared media/file player used by the preview pane and the full viewer.
 // Memory rule: exactly one media element per player, released in dispose().
 import "./media.css";
+import { createControls, type Controls, type QueueNav } from "./controls";
 import { api, type Entry } from "../api";
 import { canPlayAudio, canPlayVideo, canViewImage, canViewText, kindOf, type Kind } from "../kinds";
 import { el, errMsg, formatDate, formatSize } from "../ui/common";
@@ -19,6 +20,8 @@ export interface PlayerOptions {
   onEnded?: () => void;
   /** Preview-pane mode: video gets a thumbnail poster + preload="none" until played; images load a thumbnail first. */
   lite?: boolean;
+  /** Viewer playlist hooks (prev/next, shuffle, repeat) for the audio player. */
+  queue?: QueueNav;
 }
 
 /** PDFs render in WebView2's built-in viewer via an iframe. */
@@ -35,7 +38,20 @@ export interface Player {
 
 const VOL_KEY = "lumen.media.volume";
 const MUTE_KEY = "lumen.media.muted";
-const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+const RATE_KEY = "lumen.media.rate";
+
+function loadRate(): number {
+  try {
+    const v = parseFloat(localStorage.getItem(RATE_KEY) ?? "");
+    return Number.isFinite(v) && v >= 0.25 && v <= 4 ? v : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function saveRate(r: number): void {
+  try { localStorage.setItem(RATE_KEY, String(r)); } catch { /* storage unavailable */ }
+}
 
 function loadVolume(): { volume: number; muted: boolean } {
   try {
@@ -60,8 +76,8 @@ export function releaseMedia(m: HTMLMediaElement): void {
   try { m.load(); } catch { /* ignore */ }
 }
 
-export function glyphFor(entry: Entry): SVGSVGElement {
-  return entryIcon(entry);
+export function glyphFor(entry: Entry, px = 16): HTMLElement | SVGSVGElement {
+  return entryIcon(entry, px);
 }
 
 function isEditable(t: EventTarget | null): boolean {
@@ -83,7 +99,7 @@ export function infoCard(entry: Entry, opts: { message?: string; button?: string
     api.openExternal(entry.path).catch((e) => console.warn("openExternal failed", errMsg(e)));
   });
   return el("div", { class: "lm-card" },
-    el("div", { class: "lm-card-glyph" }, glyphFor(entry)),
+    el("div", { class: "lm-card-glyph" }, glyphFor(entry, 64)),
     el("div", { class: "lm-card-name", title: entry.name }, entry.name),
     opts.message ? el("div", { class: "lm-card-msg" }, opts.message) : null,
     el("dl", { class: "lm-meta" }, ...rows.flatMap(([k, v]) => [el("dt", {}, k), el("dd", { title: v }, v)])),
@@ -106,11 +122,15 @@ export function createPlayer(entry: Entry, opts: PlayerOptions): Player {
   let subUrl: string | null = null;
   let frame: HTMLIFrameElement | null = null;
   let pdfTimer: number | undefined;
+  let chipTimer: number | undefined;
+  let controls: Controls | null = null;
   /** Persist the resume position (set up for long media). */
   let saveResume: () => void = () => { /* none */ };
 
   const showFallback = () => {
     if (disposed) return;
+    if (controls) { controls.destroy(); controls = null; }
+    clearTimeout(chipTimer);
     if (media) { releaseMedia(media); media = null; }
     saveResume = () => { /* none */ };
     keyHandler = () => false;
@@ -125,14 +145,19 @@ export function createPlayer(entry: Entry, opts: PlayerOptions): Player {
     } else {
       const lite = !!opts.lite && !opts.autoplay;
       const m = kind === "video"
-        ? el("video", { class: "lm-video", controls: true, preload: lite ? "none" : "metadata", playsinline: true })
-        : el("audio", { class: "lm-audio", controls: true, preload: lite ? "none" : "metadata" });
+        ? el("video", { class: "lm-video", preload: lite ? "none" : "metadata", playsinline: true })
+        : el("audio", { class: "lm-audio", preload: lite ? "none" : "metadata" });
+      m.controls = false;
       media = m;
       if (lite && m instanceof HTMLVideoElement) m.poster = api.thumbUrl(entry.path, 512, entry.modified);
       const vol = loadVolume();
       m.volume = vol.volume;
       m.muted = vol.muted;
+      const rate = loadRate();
+      m.defaultPlaybackRate = rate;
+      m.playbackRate = rate;
       m.addEventListener("volumechange", () => saveVolume(m), sig);
+      m.addEventListener("ratechange", () => saveRate(m.playbackRate), sig);
       m.addEventListener("error", showFallback, sig);
       if (m instanceof HTMLVideoElement) {
         // A "video" whose video track can't be decoded (e.g. HEVC) loads with 0x0 dimensions.
@@ -141,23 +166,14 @@ export function createPlayer(entry: Entry, opts: PlayerOptions): Player {
       if (opts.onEnded) m.addEventListener("ended", opts.onEnded, sig);
       if (opts.autoplay) m.addEventListener("canplay", () => { m.play().catch(() => { /* blocked */ }); }, { ...sig, once: true });
 
-      const speed = el("select", { class: "lm-speed", title: "Playback speed", "aria-label": "Playback speed" },
-        ...SPEEDS.map((s) => el("option", { value: String(s) }, `${s}×`)));
-      speed.value = "1";
-      speed.addEventListener("change", () => { m.playbackRate = parseFloat(speed.value) || 1; }, sig);
-      m.addEventListener("ratechange", () => { speed.value = String(m.playbackRate); }, sig);
+      // Resume chip (filled below for long media).
+      const chipHost = el("div", { class: "lm-resume" });
+      chipHost.hidden = true;
+
+      const ctl = createControls({ media: m, entry, mode: opts.mode, signal: ac.signal, chip: chipHost, lite, queue: opts.queue });
+      controls = ctl;
 
       // Subtitles (video only): sidecar .vtt/.srt next to the file, probed once (on first play in lite mode).
-      const ccBtn = el("button", { class: "lm-cc", type: "button", title: "Subtitles (C)", "aria-label": "Toggle subtitles", "aria-pressed": "true" }, "CC");
-      ccBtn.hidden = true;
-      const setCc = (on: boolean) => {
-        const tt = m.textTracks[0];
-        if (!tt) return;
-        tt.mode = on ? "showing" : "hidden";
-        ccBtn.setAttribute("aria-pressed", String(on));
-        ccBtn.classList.toggle("lm-cc-on", on);
-      };
-      ccBtn.addEventListener("click", () => setCc(m.textTracks[0]?.mode !== "showing"), sig);
       let subsProbed = false;
       const probeSubs = () => {
         if (subsProbed || kind !== "video") return;
@@ -169,9 +185,8 @@ export function createPlayer(entry: Entry, opts: PlayerOptions): Player {
           const track = el("track", { kind: "subtitles", label: "Subtitles", srclang: "und", default: true });
           track.src = url;
           m.append(track);
-          ccBtn.hidden = false;
           // `default` only applies at load; force showing for tracks added later.
-          queueMicrotask(() => setCc(true));
+          queueMicrotask(() => { if (!disposed && media === m) ctl.enableCaptions(); });
         }).catch(() => { /* ignore */ });
       };
       if (lite) {
@@ -181,8 +196,6 @@ export function createPlayer(entry: Entry, opts: PlayerOptions): Player {
       }
 
       // Resume playback for long media.
-      const chipHost = el("div", { class: "lm-resume" });
-      chipHost.hidden = true;
       let lastSave = 0;
       m.addEventListener("loadedmetadata", () => {
         if (!Number.isFinite(m.duration) || m.duration < RESUME_MIN_DURATION) return;
@@ -191,10 +204,10 @@ export function createPlayer(entry: Entry, opts: PlayerOptions): Player {
         if (t > 5 && t < m.duration * 0.95 && m.currentTime < 1) {
           m.currentTime = t;
           const startOver = el("button", { class: "lm-resume-btn", type: "button" }, "Start over");
-          startOver.addEventListener("click", () => { m.currentTime = 0; clearResume(entry); chipHost.hidden = true; }, sig);
+          startOver.addEventListener("click", (e) => { e.stopPropagation(); m.currentTime = 0; clearResume(entry); chipHost.hidden = true; }, sig);
           chipHost.replaceChildren(el("span", {}, `Resumed at ${formatClock(t)}`), el("span", { class: "lm-resume-dot" }, "·"), startOver);
           chipHost.hidden = false;
-          window.setTimeout(() => { if (!disposed) chipHost.hidden = true; }, 8000);
+          chipTimer = window.setTimeout(() => { if (!disposed) chipHost.hidden = true; }, 8000);
         }
       }, sig);
       m.addEventListener("timeupdate", () => {
@@ -204,54 +217,9 @@ export function createPlayer(entry: Entry, opts: PlayerOptions): Player {
       m.addEventListener("pause", () => saveResume(), sig);
       m.addEventListener("ended", () => clearResume(entry), sig);
 
-      const bar = el("div", { class: "lm-mbar" },
-        el("span", { class: "lm-keys-hint" }, kind === "video" ? "Space · ←/→ · ↑/↓ · F · M · C" : "Space · ←/→ · ↑/↓ · M"),
-        el("span", { class: "lm-mbar-right" }, ccBtn, el("label", { class: "lm-speed-wrap" }, "Speed ", speed)),
-      );
-
-      if (kind === "video") {
-        root.append(el("div", { class: "lm-video-wrap" }, m, chipHost), bar);
-      } else {
-        root.append(el("div", { class: "lm-audio-card" },
-          el("div", { class: "lm-album" }, entryIcon(entry)),
-          el("div", { class: "lm-audio-name", title: entry.name }, entry.name),
-          chipHost,
-          m,
-          bar,
-        ));
-      }
+      root.append(ctl.root);
       m.src = api.mediaUrl(entry.path);
-
-      keyHandler = (e) => {
-        if (e.ctrlKey || e.altKey || e.metaKey) return false;
-        const cur = media;
-        if (!cur) return false;
-        switch (e.key) {
-          case " ": case "Spacebar": case "k":
-            if (cur.paused) cur.play().catch(() => { /* ignore */ }); else cur.pause();
-            break;
-          case "ArrowLeft": cur.currentTime = Math.max(0, cur.currentTime - 5); break;
-          case "ArrowRight":
-            cur.currentTime = Math.min(Number.isFinite(cur.duration) ? cur.duration : Infinity, cur.currentTime + 5);
-            break;
-          case "ArrowUp": cur.muted = false; cur.volume = Math.min(1, Math.round((cur.volume + 0.1) * 10) / 10); break;
-          case "ArrowDown": cur.volume = Math.max(0, Math.round((cur.volume - 0.1) * 10) / 10); break;
-          case "m": case "M": cur.muted = !cur.muted; break;
-          case "c": case "C":
-            if (!cur.textTracks.length) return false;
-            ccBtn.click();
-            break;
-          case "f": case "F":
-            if (!(cur instanceof HTMLVideoElement)) return false;
-            if (document.fullscreenElement) document.exitFullscreen().catch(() => { /* ignore */ });
-            else cur.requestFullscreen().catch(() => { /* ignore */ });
-            break;
-          default: return false;
-        }
-        e.preventDefault();
-        e.stopPropagation();
-        return true;
-      };
+      keyHandler = ctl.handleKey;
     }
   } else if (!entry.isDir && kind === "image" && canViewImage(entry.ext)) {
     const img = el("img", { class: "lm-img", decoding: "async", alt: entry.name, draggable: "false" });
@@ -325,6 +293,8 @@ export function createPlayer(entry: Entry, opts: PlayerOptions): Player {
       disposed = true;
       try { saveResume(); } catch { /* ignore */ }
       saveResume = () => { /* none */ };
+      clearTimeout(chipTimer);
+      if (controls) { controls.destroy(); controls = null; }
       if (media) {
         media.querySelectorAll("track").forEach((t) => t.remove());
         releaseMedia(media);
@@ -333,8 +303,7 @@ export function createPlayer(entry: Entry, opts: PlayerOptions): Player {
       if (subUrl) { URL.revokeObjectURL(subUrl); subUrl = null; }
       clearTimeout(pdfTimer);
       if (frame) { frame.src = "about:blank"; frame.remove(); frame = null; }
-      const img = root.querySelector("img");
-      if (img) img.removeAttribute("src");
+      root.querySelectorAll("img").forEach((img) => img.removeAttribute("src"));
       if (document.fullscreenElement && root.contains(document.fullscreenElement)) {
         document.exitFullscreen().catch(() => { /* ignore */ });
       }
